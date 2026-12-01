@@ -12,12 +12,12 @@ log, `laserlock.log`, is written next to it and reloaded at start (Devices → L
 
 ## Saved instruments (roles)
 
-Every instrument has a *role* (e.g. `scope`, `opl2`). The Devices dialog assigns instruments to roles and saves
+Every instrument has a *role* (e.g. `opl2`, `laser`, `sa`). The Devices dialog assigns instruments to roles and saves
 them under `roles` **by serial number**, so a moved USB/COM port is found again (status "moved").
 
 ```json
 "roles": {
-  "scope": {"kind": "rigol_mho5104", "address": "USB0::0x1AB1::0x0450::MHO5C283M0017::INSTR",
+  "sa": {"kind": "hp8563e", "address": "GPIB0::18::INSTR",
             "serial": "MHO5C283M0017", "model": "MHO5104"}
 }
 ```
@@ -27,13 +27,13 @@ At start-up the saved instruments are connected directly (no scan). An instrumen
 ## LAN instruments
 
 VISA doesn't list LAN instruments by itself, so the addresses in `visa.lan_addresses` are probed on every
-GPIB / VISA scan. The default is the Rigol at `TCPIP::192.168.1.10::INSTR`. Add more in Devices… → LAN: a bare
+GPIB / VISA scan. The list is empty by default. Add more in Devices… → LAN: a bare
 IP (`192.168.1.10`), a LAN–GPIB gateway (`192.168.1.20,gpib0,5`) or a full VISA resource. Each section of the
 Devices dialog can also be scanned on its own (Scan COM ports, Scan GPIB / VISA / LAN).
 
 ## Shared instrument claims
 
-Tunable Laser Stabilization and Lab Tools Management share instruments (the Rigol, the lasers, the HP 8563E). Connecting one writes a small claim file to `%LOCALAPPDATA%\BenchClaims`; the other application refuses to connect it ("in use by …"), disables its Connect buttons and never probes it while scanning. Claims are released on disconnect and exit; a claim left by a crashed application is ignored.
+Tunable Laser Stabilization and Lab Tools Management share instruments (the laser, the HP 8563E). Connecting one writes a small claim file to `%LOCALAPPDATA%\BenchClaims`; the other application refuses to connect it ("in use by …"), disables its Connect buttons and never probes it while scanning. Claims are released on disconnect and exit; a claim left by a crashed application is ignored.
 
 ## Data files
 

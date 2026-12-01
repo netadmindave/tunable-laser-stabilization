@@ -1,6 +1,14 @@
 """Laser lock module: lasers, Rigol, beat check, laser lock sequence, scope monitor (simulated bench)."""
 import pytest
 
+import importlib.util as _ilu  # noqa: E402
+import os as _os  # noqa: E402
+_spec = _ilu.spec_from_file_location("_ll_features", _os.path.join(_os.path.dirname(_os.path.dirname(__file__)),
+                                                                   "features.py"))
+_feat = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_feat)
+SCOPE_ENABLED = _feat.SCOPE_ENABLED          # the scope is out of the app: its tests are skipped
+
 from laserlock import SafetyError
 
 
@@ -23,6 +31,7 @@ def _use_sws(monkeypatch):
     import laserlock_addons.laser_lock as LL
     from laserlock.addonkit import REGISTRY
     monkeypatch.setattr(LL, "ENABLED_LASERS", ("sws17101",))
+    monkeypatch.setattr(LL, "LASER_MODELS", ("sws",))
     monkeypatch.setattr(REGISTRY.roles["laser"], "kinds", ["sws17101"])
 
 
@@ -117,6 +126,7 @@ def test_comb_tooth():
     assert abs(t.laser_hz_if_above - nu) < 1
 
 
+@pytest.mark.skipif(not SCOPE_ENABLED, reason="the oscilloscope is out of the app (features.py)")
 def test_rigol_generic_capture_and_nyquist_plan(bench):
     from laserlock_addons.laser_lock import RigolMHO5104
     t, v = bench.scope.capture(1)
@@ -124,11 +134,13 @@ def test_rigol_generic_capture_and_nyquist_plan(bench):
     assert RigolMHO5104.plan_nyquist(25e6, 1_000_000)["sample_rate"] >= 50e6
 
 
+@pytest.mark.skipif(not SCOPE_ENABLED, reason="the oscilloscope is out of the app (features.py)")
 def test_beat_check_finds_offset_beat_with_the_scope(bench):
     from laserlock_addons.laser_lock import BeatCheckConfig, verify_beat
     bench.laser.set_wavelength_nm(1550.1)          # beat at 51.8 MHz in the simulator
     bench.laser.output_on(confirm=True)
-    _scope_fast(bench.scope)
+    if getattr(bench, "scope", None) is not None:
+        _scope_fast(bench.scope)
     r = verify_beat(bench.opl2, scope=bench.scope, cfg=BeatCheckConfig(source="scope", scope_channel=2), scope_name="Rigol FFT")
     assert r.found and r.source == "Rigol FFT" and abs(r.offset_hz - 1.8e6) < 0.2e6, r
     bench.laser.output_off()
@@ -147,7 +159,8 @@ def _lock_run(world, bench, **kw):
     """Target 51.8 MHz as given (where the sim laser beat sits at 1550.100 nm); the OPL #2 counter is blind."""
     from laserlock_addons.laser_lock import LaserLockParams, LaserLockSequence
     asked = []
-    _scope_fast(bench.scope)
+    if getattr(bench, "scope", None) is not None:
+        _scope_fast(bench.scope)
     world.opl2.counter_blind = True
     bench.opl2.set_target_beatnote(51.8)
     p = dict(wavelength_nm=1550.1, dwell_s=2.0, poll_s=0.1, servo_wait_s=0.2, scope_every_s=0.3,
@@ -160,6 +173,7 @@ def _lock_run(world, bench, **kw):
     return ok, seq, asked
 
 
+@pytest.mark.skipif(not SCOPE_ENABLED, reason="the oscilloscope is out of the app (features.py)")
 def test_laser_lock_without_counter_beat_scope_monitors(world, bench):
     """Comb → laser → limits → servo → monitor: no counter beat, no retarget, the scope reports the FWHM."""
     from laserlock_addons.laser_lock import scope_owner
@@ -185,6 +199,7 @@ def test_beat_fwhm_on_a_synthetic_line():
     assert df <= r["fwhm_hz"] < 3 * df                                    # a pure tone: about one Hann bin wide
 
 
+@pytest.mark.skipif(not SCOPE_ENABLED, reason="the oscilloscope is out of the app (features.py)")
 def test_autotune_with_scope_starts_from_existing_settings(world, bench):
     from laserlock_addons.laser_lock import scope_owner
     from laserlock_addons.laser_lock.autotune import AutoTuner, TuneConfig
@@ -194,7 +209,7 @@ def test_autotune_with_scope_starts_from_existing_settings(world, bench):
     g0 = bench.opl2.get_pll_gain()
     tu = AutoTuner(bench.opl2, TuneConfig(metric="fwhm_move_scope", gains_db=[-50.0], int_corners_hz=[100.0],
                                           strategy="grid", dwell_s=0.0, averages=3, scope_channel=2),
-                   scope=bench.scope)
+                   scope=getattr(bench, "scope", None))
     best = tu.run()
     assert len(tu.trials) == 2 and tu.trials[0].gain_db == g0             # trial 1 = the existing settings
     x = tu.trials[0].extra

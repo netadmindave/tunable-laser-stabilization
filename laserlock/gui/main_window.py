@@ -211,7 +211,19 @@ class MainWindow(QMainWindow):
         m.addAction("Change data folder…", self.change_data_folder)
         m.addAction("Open settings folder", lambda: self._open_path(os.path.dirname(self.settings.path)))
         m = mb.addMenu("Help")
+        m.addAction("Manual", self.show_manual)
         m.addAction("Settings file location", lambda: W.notice(self, "Settings", f"Auto-saved to:\n{self.settings.path}"))
+        m.addSeparator()
+        m.addAction("About", self.show_about)
+
+    def show_manual(self):
+        from .help import ManualDialog
+        self._manual = ManualDialog(self)
+        self._manual.show()
+
+    def show_about(self):
+        from .help import AboutDialog
+        AboutDialog(self).exec()
 
     def _build_topbar(self):
         bar = QFrame()

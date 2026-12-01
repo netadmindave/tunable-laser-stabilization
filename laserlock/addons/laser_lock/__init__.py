@@ -1,4 +1,4 @@
-"""Laser lock module — tunable laser, SLICE-OPL #2 (Brimrose AOM), Rigol MHO5104 (beat monitor), Laser lock page.
+"""Laser lock module — HP 8168D laser, SLICE-OPL #2 (Brimrose AOM), HP 8563E (beat instrument), Laser lock page.
 
 Scripting::
 
@@ -18,6 +18,8 @@ from .sws17101 import SWS17101
 # Lasers the app offers. The code for both stays (hp8168.py, sws17101.py, their sims and tests); list the one(s)
 # in use here. Bench: HP 8168D (the SWS17101 is out of the app for now).
 ENABLED_LASERS = ("hp8168",)
+LASER_MODELS = ("hp8168d",)          # of the HP 8168 family, only the D is in use
+from .features import SCOPE_ENABLED   # the scope is out of the app (HP 8563E only); see features.py
 from .rigol_mho5104 import RigolMHO5104
 from .beat_check import BeatCheckConfig, beat_fwhm, measure_beat, verify_beat
 from .laser_sequence import LaserLockParams, LaserLockSequence
@@ -32,7 +34,7 @@ def _classify(idn: str):
     if any(w in u for w in ("SWS1", "JDS_UNIPHASE", "JDS UNIPHASE", "TUNICS")):
         return "sws17101" if "sws17101" in ENABLED_LASERS else None      # SWS left out of the app for now
     if "MHO5" in u or ("RIGOL" in u and "MHO" in u):
-        return "rigol_mho5104"
+        return "rigol_mho5104" if SCOPE_ENABLED else None        # scope out of the app
     return None
 
 
@@ -152,13 +154,15 @@ def register(api):
     api.add_opener("sliceopl", api.serial_opener(SliceOPL, 115200, 1.0))
     api.add_device("hp8168", HP8168, "HP 8168D/E tunable laser")
     api.add_device("sws17101", SWS17101, "JDSU SWS17101 tunable laser")
-    api.add_device("rigol_mho5104", RigolMHO5104, "Rigol MHO5104 oscilloscope")
+    if SCOPE_ENABLED:
+        api.add_device("rigol_mho5104", RigolMHO5104, "Rigol MHO5104 oscilloscope")
 
     api.add_role("opl2", "OPL #2 · laser → Brimrose", ["sliceopl"], capabilities=("opl",), order=20)
     api.add_role("laser", "Tunable laser", list(ENABLED_LASERS), capabilities=("tunable_laser",),
                  poll_s=2.0, order=21)
-    api.add_role("scope", "Oscilloscope · Rigol MHO5104", ["rigol_mho5104"], capabilities=("scope",),
-                 poll_s=2.0, bench_row=True, order=30)
+    if SCOPE_ENABLED:
+        api.add_role("scope", "Oscilloscope · Rigol MHO5104", ["rigol_mho5104"], capabilities=("scope",),
+                     poll_s=2.0, bench_row=True, order=30)
 
     api.add_visa_classifier(_classify)
     api.add_visa_probe("SWS17101 status-byte read", _probe_sws, priority=60)
@@ -173,10 +177,10 @@ def register(api):
     api.add_overview_panel("opl2", "overview:OPL2Card", order=20)
     api.add_overview_panel("laser", "overview:LaserCard", order=21)
     api.add_chain_pill("laser", "Laser → comb · OPL #2", "opl2", _pill_laser, order=20)
-    api.add_summary("scope", _scope_summary)
-
-    api.add_reference("scope", "rear 10 MHz REF IN", "switch", status=lambda d: d.get("ext_ref"), option="ext_ref",
-                      note=":SYSTem:RCLock")
+    if SCOPE_ENABLED:
+        api.add_summary("scope", _scope_summary)
+        api.add_reference("scope", "rear 10 MHz REF IN", "switch", status=lambda d: d.get("ext_ref"),
+                          option="ext_ref", note=":SYSTem:RCLock")
 
     from laserlock.core.units import eng
 

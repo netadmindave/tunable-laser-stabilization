@@ -47,12 +47,23 @@ NEEDS = {
     "fwhm_move_scope": ("scope", "scope"),
 }
 SCOPE_METRICS = ("phase_scope", "fwhm_scope", "move_scope", "fwhm_move_scope")
+
+from .features import SCOPE_ENABLED  # noqa: E402
+if not SCOPE_ENABLED:
+    # no scope: integrated phase (needs a time record) is gone; FWHM / movement come from the HP 8563E
+    METRICS.pop("phase_scope", None)
+    NEEDS.pop("phase_scope", None)
+    METRICS["fwhm_scope"] = ("Smallest beat FWHM (spectrum analyzer)", "Hz", +1)
+    METRICS["move_scope"] = ("Least beat movement (spectrum analyzer, std of the peak)", "Hz", +1)
+    METRICS["fwhm_move_scope"] = ("Smallest FWHM and least movement together (spectrum analyzer)", "× start", +1)
+    for _k in ("fwhm_scope", "move_scope", "fwhm_move_scope"):
+        NEEDS[_k] = ("scope", "spectrum analyzer")
 SCOPE_USER = "OPL auto-tune"
 
 
 @dataclass
 class TuneConfig:
-    metric: str = "phase_scope"
+    metric: str = "fwhm_scope"
     gains_db: List[float] = field(default_factory=lambda: list(np.arange(-60.0, -39.0, 1.0)))
     int_corners_hz: List[float] = field(default_factory=lambda: [50.0, 100.0, 200.0, 500.0, 1000.0])
     diff_corners_hz: Optional[List[float]] = None

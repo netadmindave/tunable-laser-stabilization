@@ -36,6 +36,9 @@ def channel(settings) -> int:
 
 def source(settings) -> str:
     """The beat instrument: "scope" (Rigol, FFT of CH2) or "sa" (HP 8563E spectrum analyzer)."""
+    from ..features import SCOPE_ENABLED
+    if not SCOPE_ENABLED:
+        return "sa"                                   # the HP 8563E is the only beat instrument
     return "sa" if settings.get(f"{KEY}.source", "scope") == "sa" else "scope"
 
 
@@ -78,7 +81,8 @@ class BeatMonitor(QWidget):
         settings.set(f"{KEY}.span_70_migrated", True)
         self.e_span = W.bind(settings, f"{KEY}.span_hz", W.EngEdit(DEFAULT_SPAN_HZ, "Hz"), DEFAULT_SPAN_HZ)
         self.ck_live = W.bind(settings, f"{KEY}.live", QCheckBox("Live (1 s)"), True)
-        p.add(W.hbox(W.field("Beat instrument", self.c_src), self.f_ch, W.field("Span around target", self.e_span),
+        self.f_src = W.field("Beat instrument", self.c_src)
+        p.add(W.hbox(self.f_src, self.f_ch, W.field("Span around target", self.e_span),
                      self.ck_live,
                      W.button("Capture", "primary", self.capture), None))
         self.r_off = W.Readout("Peak − target", big=True)
@@ -88,6 +92,7 @@ class BeatMonitor(QWidget):
         p.add(W.hbox(self.r_off, self.r_fwhm, self.r_move, self.r_lvl, None))
         plots = QHBoxLayout()
         self.spec = W.plot(220, "Power (linear, rel. to peak)", "Frequency (Hz)", title="beat_spectrum")
+        self.f_spec = W.Freshness(self.spec)
         self.c_spec = self.spec.plot(pen=W.pen(T.PLOT2, 1.2))
         self.c_spec.setDownsampling(auto=True, method="peak")
         self.c_spec.setClipToView(True)
@@ -106,6 +111,11 @@ class BeatMonitor(QWidget):
         v.addWidget(p)
         v.addWidget(self._linewidth_panel(settings))
 
+        from ..features import SCOPE_ENABLED
+        if not SCOPE_ENABLED:                             # HP 8563E only: no instrument choice, no scope plot
+            self.c_src.setCurrentIndex(max(0, self.c_src.findData("sa")))
+            for w_ in (self.f_src, self.f_ch, self.wave):
+                w_.hide()
         self._src_changed()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -178,6 +188,7 @@ class BeatMonitor(QWidget):
         self.lw_write.setText(r["writeup"])
         f = np.asarray(r["f"])
         self.c_spec.setData(f, 10 ** ((np.asarray(r["avg_db"]) - np.max(r["avg_db"])) / 10))
+        self.f_spec.mark()
         self.hub.emit_log("BEAT", r["writeup"] + f" · max hold {mhz(r['fwhm_maxhold_hz'])}")
 
     # ---- capture -----------------------------------------------------------------------------------
@@ -261,6 +272,7 @@ class BeatMonitor(QWidget):
             return
         if r.get("f") is not None:
             self.c_spec.setData(np.asarray(r["f"]), 10 ** (np.asarray(r["p_db"]) / 10))   # linear power
+            self.f_spec.mark()
         pk = r["peak_hz"]
         off = pk - tgt if tgt else float("nan")
         self.peaks.append(pk)

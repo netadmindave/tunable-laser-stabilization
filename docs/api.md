@@ -21,14 +21,14 @@ from laserlock import sim
 
 ```python
 with discovery.connect_all() as bench:
-    opl2, laser, scope = bench.devices["opl2"], bench.devices["laser"], bench.devices.get("scope")
+    opl2, laser, sa = bench.devices["opl2"], bench.devices["laser"], bench.devices["sa"]
     print(opl2.poll()["pll_out_v"], laser.get_wavelength_nm())
 ```
 
 ## Run the lock
 
 ```python
-p = LaserLockParams(wavelength_nm=1550.0, beat_role="scope", beat_near_hz=10e6, beat_still_hz=10e6,
+p = LaserLockParams(wavelength_nm=1550.0, beat_role="sa", beat_near_hz=10e6, beat_still_hz=10e6,
                     beat_still_s=30, scope_span_hz=70e6)
 seq = LaserLockSequence(bench.devices, p, on_step=lambda s: print(s.id, s.status, s.detail),
                         ask=lambda q, rows=None: True)
@@ -38,7 +38,7 @@ ok = seq.run()
 ## Measure the beat
 
 ```python
-r = measure_beat(scope, 2, center_hz=50e6, span_hz=70e6)          # scope: FFT of CH2
+r = measure_beat_sa(sa, center_hz=50e6, span_hz=70e6)             # HP 8563E
 r = measure_beat_sa(bench.devices["sa"], 50e6, 70e6)               # HP 8563E
 print(r["peak_hz"], r["fwhm_hz"], r["rbw_hz"])
 ```
@@ -46,6 +46,6 @@ print(r["peak_hz"], r["fwhm_hz"], r["rbw_hz"])
 ## Auto-tune
 
 ```python
-tu = AutoTuner(opl2, TuneConfig(metric="fwhm_scope", gains_db=[-55, -50, -45]), scope=scope)
+tu = AutoTuner(opl2, TuneConfig(metric="fwhm_scope", gains_db=[-55, -50, -45]), scope=sa)   # SA stands in
 best = tu.run()
 ```

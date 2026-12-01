@@ -64,7 +64,7 @@ class LaserLockParams:
     poll_s: float = 0.5
     servo_wait_s: float = 2.0
     scope_channel: int = 2
-    beat_role: str = "scope"                    # "scope" (Rigol) or "sa" (HP 8563E): the beat instrument
+    beat_role: str = "sa"                       # the beat instrument: "sa" (HP 8563E); "scope" only if enabled
     scope_span_hz: float = 70e6                 # span the beat instrument watches around the OPL target
     beat_near_hz: float = 10e6                  # before the servo: beat within this of the target …
     beat_still_hz: float = 10e6                 # … moving less than this (peak to peak) …

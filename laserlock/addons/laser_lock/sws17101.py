@@ -23,6 +23,14 @@ SETTLE_MOTOR_S = 0.8
 SETTLE_ENABLE_S = 1.2
 MAX_POWER_DBM = 10.0
 
+# Bench query test (V4.02, after the stale-reply fix): the laser answers these and nothing else of the catalog —
+#   *IDN? → JDS_Uniphase,SWS17101,0,V4.02 · L? → nm · P? → power in the current unit · F? → GHz
+#   LIMIT? → YES/NO (power limit: the set power isn't reached) · SPEED? → tuning speed setting
+# No reply: STATE? STATUS? LMIN? LMAX? PMIN? PMAX? UNIT? VERSION? ID? TYPE? SCAN? SCANB? SCANE? MOTOR? COHCTL?
+#   CTRL? FSC? APC?  (so the unit can't be read: power is always read and written in dBm)
+CONFIRMED_QUERIES = ("*IDN?", "L?", "P?", "F?", "LIMIT?", "SPEED?")
+FSC_RANGE_GHZ = 2.0               # front panel: Δf in 0.01 GHz steps; manual: fine tuning ±2 GHz
+
 
 def _speed_get(d):
     return d.query_float("SPEED?")
@@ -139,7 +147,6 @@ class SWS17101(Device):
     def identify(self) -> Identity:
         raw = self.query("*IDN?") or ""
         self._dbm()                                    # the laser can't report its unit: work in dBm always
-        self.probe_extras()
         p = [x.strip() for x in raw.split(",")]
         return Identity(self.KIND, model=p[1] if len(p) > 1 else "SWS17101",
                         serial=p[2] if len(p) > 2 else "", firmware=p[3] if len(p) > 3 else "",
@@ -273,28 +280,44 @@ class SWS17101(Device):
         if self.has_fsc():
             opts.insert(2, Opt("fsc_ghz", "Fine tuning Δf (FSC)", "Wavelength", "number",
                                lambda d: d.get_fsc_ghz(), lambda d, v: d.set_fsc_ghz(v), unit="GHz", lo=-2.0, hi=2.0,
-                               tip="±2 GHz in 0.01 GHz steps (manual + front panel). Command form FSC= / FSC? "
-                                   "found by query; every write is read back."))
+                               tip="±2 GHz in 0.01 GHz steps. Write-only (the laser doesn't answer FSC?): shows "
+                                   "the last value sent. Enabled by the supervised FSC test."))
         return opts
 
+    # ---- power limit (LIMIT? → YES / NO, bench-confirmed) ---------------------------------------
+    def get_power_limit(self) -> Optional[bool]:
+        r = self.query("LIMIT?")
+        if r is None:
+            return None
+        return r.strip().upper().startswith("Y")
+
+    # ---- FSC fine tuning: write-only (the laser doesn't answer FSC?) -----------------------------
+    # The command form FSC=<GHz> is unconfirmed until the supervised test on the Laser page (you watch the
+    # front panel's Δf). Until then only that test may send it.
+    fsc_confirmed = False
+    fsc_sent: Optional[float] = None
+
     def has_fsc(self) -> bool:
-        return bool(self.extras and self.extras.get("fsc") and _num(self.extras["fsc"]) is not None)
+        return bool(self.fsc_confirmed)
 
     def get_fsc_ghz(self) -> Optional[float]:
-        return _num(self.query("FSC?")) if self.has_fsc() else None
+        """The last Δf sent (FSC can't be read back)."""
+        return self.fsc_sent
 
-    def set_fsc_ghz(self, ghz: float) -> Optional[float]:
-        if not self.has_fsc():
-            raise SafetyError("this laser didn't answer FSC? — fine tuning isn't available over GPIB")
+    def set_fsc_ghz(self, ghz: float, test: bool = False) -> float:
+        if not (self.fsc_confirmed or test):
+            raise SafetyError("FSC isn't confirmed yet — run the supervised FSC test on the Laser page")
         v = round(float(ghz), 2)
-        if not -2.0 <= v <= 2.0:
-            raise SafetyError(f"Δf {v:+.2f} GHz outside ±2 GHz")
+        if not -FSC_RANGE_GHZ <= v <= FSC_RANGE_GHZ:
+            raise SafetyError(f"Δf {v:+.2f} GHz outside ±{FSC_RANGE_GHZ:g} GHz")
         self.write(f"FSC={v:.2f}")
         time.sleep(SETTLE_QUERY_S)
-        got = self.get_fsc_ghz()
-        if got is None or abs(got - v) > 0.006:
-            raise SafetyError(f"FSC write not confirmed: asked {v:+.2f} GHz, laser reports {got}")
-        return got
+        self.fsc_sent = v
+        return v
+
+    def set_frequency_ghz(self, ghz: float) -> Optional[float]:
+        """Tune by optical frequency: converted to wavelength and set with the confirmed L= command."""
+        return self.set_wavelength_nm(299_792_458.0 / (float(ghz) * 1e9) * 1e9)
 
     # ---- speed / coherence ------------------------------------------------------------------
     def set_speed(self, speed: int):
@@ -340,8 +363,8 @@ class SWS17101(Device):
                 "power": (pv if self.display_unit == "DBM" else (round(pw * 1e3, 4) if pw else None)),
                 "power_unit": self.display_unit, "power_w": pw, "power_dbm": w_to_dbm(pw) if pw else None,
                 "output_on": on, "coherence_sent": self.coherence_sent, "grid_nm": self.grid_nm,
-                "fsc_ghz": self.get_fsc_ghz() if self.has_fsc() else None,
-                "apc": (self.extras or {}).get("apc")}
+                "fsc_ghz": self.fsc_sent, "power_limit": self.get_power_limit(),
+                "_fsc_flag_seen": self.fsc_confirmed}
 
     def snapshot(self) -> Dict[str, Any]:
         d = self.poll()

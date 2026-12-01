@@ -200,7 +200,9 @@ class LaserPage(Page):
         self.bridge.done.connect(self._scan_done)
         self.stop_evt = threading.Event()
         from .. import ENABLED_LASERS
-        self.models = {k_: m_ for k_, m_ in MODELS.items() if m_["kind"] in ENABLED_LASERS}
+        from .. import LASER_MODELS
+        self.models = {k_: m_ for k_, m_ in MODELS.items() if m_["kind"] in ENABLED_LASERS and k_ in LASER_MODELS} \
+            or {k_: m_ for k_, m_ in MODELS.items() if m_["kind"] in ENABLED_LASERS}      # never empty
         self.model_key = settings.get(f"{k}.model", "hp8168d")          # bench: HP 8168D
         if self.model_key not in self.models:
             self.model_key = next(iter(self.models))

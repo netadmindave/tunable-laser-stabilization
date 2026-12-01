@@ -161,9 +161,11 @@ class OPLPage(Page):
         g.addWidget(p, 1, 0)
 
         p = W.Panel("Beat error (Hz) and PLL out (V)")
-        self.plot = W.plot(220)
-        self.c_err = self.plot.plot(pen=W.pen(T.PLOT1))
-        self.c_out = self.plot.plot(pen=W.pen(T.PLOT2))
+        self.plot = W.time_plot(W.plot(220, "", "minutes"))
+        W.legend(self.plot)
+        self.c_err = self.plot.plot(pen=W.pen(T.PLOT1), name="beat error (Hz)")
+        self.c_out = self.plot.plot(pen=W.pen(T.PLOT2), name="PLL out (V)")
+        self.i_err = W.Inset(self.plot, "{:+.1f}", "Hz")
         self.hist = W.History()
         p.add(self.plot)
         g.addWidget(p, 1, 1)
@@ -271,7 +273,9 @@ class OPLPage(Page):
         p = W.Panel("Auto-tune servo filter", self.pill_tune)
         self.t_metric = W.bind(self.settings, f"{key}.metric", W.combo([(f"{v[0]} — needs {NEEDS[k][1]}", k)
                                                                      for k, v in METRICS.items()]),
-                               "phase_scope")
+                               "fwhm_scope")
+        if self.t_metric.currentData() is None:          # saved metric no longer offered (scope out of the app)
+            self.t_metric.setCurrentIndex(max(0, self.t_metric.findData("fwhm_scope")))
         self.t_metric.currentIndexChanged.connect(lambda i: self._metric_needs())
         p.add(W.field("Optimise for", self.t_metric))
         self.t_ch = W.bind(self.settings, f"{key}.scope_ch", W.combo([("CH1", 1), ("CH2", 2), ("CH3", 3), ("CH4", 4)]),
@@ -290,7 +294,10 @@ class OPLPage(Page):
         self.t_max = W.bind(self.settings, f"{key}.max_trials", W.ispin(60, 1, 1000), 60)
         self.t_strat = W.bind(self.settings, f"{key}.strategy", W.combo([("One at a time, then refine", "coordinate"),
                                                                          ("Full grid", "grid")]), "coordinate")
-        p.add(W.grid([W.field("Scope channel", self.t_ch), W.field("Dwell per trial", self.t_dwell),
+        from ..features import SCOPE_ENABLED
+        f_ch = W.field("Scope channel", self.t_ch)
+        f_ch.setVisible(SCOPE_ENABLED)                   # no scope in the app: no channel to pick
+        p.add(W.grid([f_ch, W.field("Dwell per trial", self.t_dwell),
                       W.field("Averages", self.t_avg), W.field("Gain from", self.t_gmin),
                       W.field("Gain to", self.t_gmax), W.field("Gain step", self.t_gstep),
                       W.field("Strategy", self.t_strat), W.field("Max trials", self.t_max)], 3))
@@ -471,6 +478,8 @@ class OPLPage(Page):
         self.c_err.setData(tt, y)
         tt, y = self.hist.series("out")
         self.c_out.setData(tt, y)
+        self.i_err.show_from(self.hist, "err")
+        W.fit_time(self.plot)
         self._has_beat = has
 
     def lock_panel_extras(self):

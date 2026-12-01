@@ -15,11 +15,10 @@ dependencies = [
     "pyqtgraph>=0.13",
     "pyserial>=3.5",
     "pyvisa>=1.11",
-    "scipy>=1.7",
 ]
 
 [project.optional-dependencies]
-test = ["pytest"]
+test = ["pytest", "scipy>=1.7"]
 
 [project.scripts]
 laser-lock = "laserlock.gui.app:main"
@@ -29,7 +28,7 @@ laser-lock-cli = "laserlock.cli:main"
 include = ["laserlock*"]
 
 [tool.setuptools.package-data]
-"laserlock" = ["addons/**/*"]
+"laserlock" = ["addons/**/*", "gui/icons/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "laserlock/addons"]

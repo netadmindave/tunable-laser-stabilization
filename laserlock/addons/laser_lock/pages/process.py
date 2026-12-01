@@ -204,16 +204,19 @@ class LaserLockPage(Page):
         g.addWidget(self.mon, 1, 1, 1, 2)
 
         p = W.Panel("OPL #2 beat error")
-        self.trend = W.plot(180, "Error (Hz)", "minutes", title="laser_beat_error")
-        self.c_trend = self.trend.plot(pen=W.pen(T.PLOT1))
+        self.trend = W.time_plot(W.plot(180, "Error (Hz)", "minutes", title="laser_beat_error"))
+        W.legend(self.trend)
+        self.c_trend = self.trend.plot(pen=W.pen(T.PLOT1), name="beat error (OPL #2)")
+        self.i_trend = W.Inset(self.trend, "{:+.0f}", "Hz")
         self.win = pg.LinearRegionItem(values=(-200, 200), orientation="horizontal", movable=False,
                                        brush=pg.mkBrush(24, 57, 46, 120), pen=pg.mkPen(T.OK))
         self.trend.addItem(self.win, ignoreBounds=True)
         self.hist = W.History()
         p.add(self.trend)
-        self.strend = W.plot(160, "Hz", "minutes", title="laser_beat_scope")
-        self.strend.addLegend(offset=(10, 10))
-        self.c_fwhm = self.strend.plot(pen=W.pen(T.PLOT2), name="scope FWHM")
+        self.strend = W.time_plot(W.plot(160, "Hz", "minutes", title="laser_beat_fwhm"))
+        W.legend(self.strend)
+        self.c_fwhm = self.strend.plot(pen=W.pen(T.PLOT2), name="beat FWHM (SA)")
+        self.i_fwhm = W.Inset(self.strend, "{:.3g}", "Hz")
         self.c_poff = self.strend.plot(pen=W.pen(T.PLOT3), name="peak − target")
         self.shist = W.History()
         p.add(self.strend)
@@ -287,6 +290,8 @@ class LaserLockPage(Page):
             self.hist.add(err=err)
             tt, y = self.hist.series("err")
             self.c_trend.setData(tt, y)
+            self.i_trend.show_from(self.hist, "err")
+            W.fit_time(self.trend)
             self.win.setRegion((-win, win))
             self._tooth()
             if not self._rail_guard(bool(servo), railed, d):
@@ -516,6 +521,8 @@ class LaserLockPage(Page):
         self.c_fwhm.setData(tt, y)
         tt, y = self.shist.series("off")
         self.c_poff.setData(tt, y)
+        self.i_fwhm.show_from(self.shist, "fwhm")
+        W.fit_time(self.strend)
         self.mon.show_result({**s, "source": "lock monitor"})      # the monitor panel shows the same capture
 
     def _finished(self, ok):

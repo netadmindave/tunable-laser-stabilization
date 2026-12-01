@@ -288,7 +288,7 @@ def probe_visa_resource(rm, res: str, opts: ScanOptions) -> Found:
 
 
 # LAN instruments VISA doesn't list by itself; probed on every GPIB/VISA scan (settings: visa.lan_addresses)
-DEFAULT_LAN = ("TCPIP::192.168.1.10::INSTR",)          # Rigol MHO5104 on the bench LAN
+DEFAULT_LAN = ()                                        # (the Rigol on 192.168.1.10 is out of the app)
 
 
 def lan_addresses(settings) -> List[str]:

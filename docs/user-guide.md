@@ -11,7 +11,7 @@ rails (the OPL counter is information only).
 
 **Comb** — the comb state from Vescent FFC-100 GPS locking (`comb_status.json`) and the comb tooth near the laser.
 
-**Beat monitor** — choose the **beat instrument** (Rigol MHO5104 or HP 8563E), the scope channel and the span
+**Beat monitor** — the beat instrument is the **HP 8563E** spectrum analyzer; set the span
 around the OPL target (default 70 MHz). Shows the spectrum (linear power), peak − target, FWHM (with the RBW),
 movement over the last 10 peaks, and level. It captures only while visible with "Live" ticked; it never
 changes the instrument except, on the analyzer, centre and span.
@@ -34,11 +34,22 @@ servo on; both share the hourly limit.
 
 **Trends** — OPL beat error, and the beat instrument's FWHM and peak offset during locks.
 
+## Laser page (SWS17101)
+
+* **Wavelength ↔ frequency** — type either (nm or THz); Set tunes with `L=`.
+* **Power** — type dBm, or W in the second box (it takes mW, µW …), or drag the slider (sent when you let go).
+  **Power limit YES** (`LIMIT?`) means the laser can't deliver the set power at this wavelength.
+* **Fine tuning · FSC** — Δf ±2 GHz in 0.01 GHz steps, as Δf (GHz) or Δλ (pm); slider and boxes match. The laser
+  doesn't answer `FSC?`, so it shows the last value sent. Locked until **Test FSC** confirms the command: it sends
+  Δf 0.00, 0.05, 0.00 and asks after each whether the front panel followed.
+* **Query test (SWS17101)** — sends read-only queries and shows what the laser answers; **Copy results** for
+  pasting. Late answers are filed on their own row.
+
 ## OPL #2 page
 
 Target, dividers, servo filter, limits, sweep; **Beat monitor** tab (same panel as the Laser lock page); **Beat
 check** tab (counter, then the beat instrument; only looks). **Auto-tune** tries filter settings starting from
-the current ones and scores each trial: integrated phase (scope only), beat FWHM, movement, FWHM and movement
+the current ones and scores each trial on the spectrum analyzer: beat FWHM, movement, FWHM and movement
 together, noise pedestal or servo bump (analyzer). Trial table shows phase, FWHM and movement for every trial.
 
 ## Devices dialog
@@ -48,5 +59,10 @@ Instruments another application holds show "in use by …" and can't be connecte
 
 ## 10 MHz references
 
-Overview → references: tick external 10 MHz for the Rigol (`:SYSTem:RCLock`) or the HP 8563E (`FREF`). Your choice
+Overview → references: tick external 10 MHz for the HP 8563E (`FREF`). Your choice
 is remembered and applied each time the instrument connects.
+
+## Help menu
+
+**Help → Manual** shows these documents inside the app (also in the portable exe). **Help → About** shows the version
+and the patch; a portable exe also shows when it was built and from which git commit.
