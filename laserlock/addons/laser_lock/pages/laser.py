@@ -11,8 +11,8 @@ import threading
 import time
 
 import numpy as np
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QComboBox, QGridLayout
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtWidgets import QComboBox, QGridLayout, QMessageBox, QSlider
 
 from laserlock.addonkit import REGISTRY
 from laserlock.core.units import C_LIGHT, dbm_to_w, eng, nm_to_thz, snap_to_grid, thz_to_nm, w_to_dbm
@@ -100,7 +100,8 @@ class LaserPage(Page):
         g.addWidget(p, 0, 1)
 
         # ---- power dBm ↔ W -----------------------------------------------------------------------------
-        p = W.Panel("Power dBm ↔ W")
+        self.pill_limit = W.Pill("power limit —")
+        p = W.Panel("Power dBm ↔ W", self.pill_limit)
         self.r_pdbm = W.Readout("Actual", big=True)
         self.r_pw = W.Readout("Actual", big=True)
         p.add(W.hbox(self.r_pdbm, self.r_pw, None))
@@ -109,9 +110,21 @@ class LaserPage(Page):
         self.e_dbm.editingFinished.connect(lambda: self._p_edited("dbm"))
         self.e_w.editingFinished.connect(lambda: self._p_edited("w"))
         p.add(W.grid([W.field("Power", self.e_dbm), W.field("= ", self.e_w)], 2))
+        self.s_pw = QSlider(Qt.Horizontal)              # 0.01 dB steps; matches the dBm box
+        self.s_pw.setRange(-2000, 1000)
+        self.s_pw.setValue(0)
+        self.s_pw.valueChanged.connect(self._slider_pw)
+        self.s_pw.sliderReleased.connect(self.set_power)
+        p.add(W.hbox(W.label("−20 dBm", "lbl"), self.s_pw, W.label("+10 dBm", "lbl")))
         p.add(W.hbox(W.button("Set", "primary", self.set_power), None))
+        p.add(W.label("Type dBm or W (the W box takes mW, µW …), or drag the slider (set when you let go). "
+                      "Power limit YES (LIMIT?) = the laser can't deliver the set power here.", "hint", wrap=True))
         g.addWidget(p, 1, 0)
         self.pull = FieldPull(self.e_wl, self.e_nu, self.e_dbm, self.e_w)
+        fsc = self._fsc_panel(settings)
+        g.addWidget(fsc, 3, 0, 1, 2)
+        fsc.setVisible(self._sws_enabled())                 # SWS17101 only
+        self.pill_limit.setVisible(self._sws_enabled())    # LIMIT? is an SWS17101 query
 
         # ---- comb tooth ----------------------------------------------------------------------------------
         self.pill_tooth = W.Pill("—")
@@ -169,18 +182,28 @@ class LaserPage(Page):
         g.setColumnStretch(0, 1)
         g.setColumnStretch(1, 1)
 
-        p = W.Panel("All instrument options")
+        from PySide6.QtWidgets import QTabWidget
+        from .sws_query import QueryTest
+        self.tabs = QTabWidget()
         self.opts = OptionsPanel(hub, self.ROLE, columns=3,
-                                 intro="Every setting the connected laser exposes over GPIB (written and read back).")
-        p.add(self.opts)
-        self.v.addWidget(p)
+                                 intro="Every setting the connected laser exposes over GPIB, read from the laser "
+                                       "(written and read back).")
+        self.tabs.addTab(self.opts, "All instrument options")
+        self.query_test = QueryTest(hub, settings)
+        if self._sws_enabled():
+            self.tabs.addTab(self.query_test, "Query test (SWS17101)")
+        self.v.addWidget(self.tabs)
         self.v.addStretch(1)
 
         self.bridge = _Bridge()
         self.bridge.progress.connect(lambda i, n, wl: self.l_scan.setText(f"{i}/{n} · {wl:.3f} nm"))
         self.bridge.done.connect(self._scan_done)
         self.stop_evt = threading.Event()
-        self.model_key = settings.get(f"{k}.model", "hp8168e")
+        from .. import ENABLED_LASERS
+        self.models = {k_: m_ for k_, m_ in MODELS.items() if m_["kind"] in ENABLED_LASERS}
+        self.model_key = settings.get(f"{k}.model", "hp8168d")          # bench: HP 8168D
+        if self.model_key not in self.models:
+            self.model_key = next(iter(self.models))
         self.actual = {"nu_hz": None, "beat_hz": None, "fceo_fpga": None}
         self._apply_model_ui()
         self._wl_edited("wl")
@@ -189,7 +212,7 @@ class LaserPage(Page):
     # ---- model -------------------------------------------------------------------------------------------
     @property
     def grid_nm(self) -> float:
-        m = MODELS.get(self.model_key, MODELS["hp8168e"])
+        m = self.models.get(self.model_key) or next(iter(self.models.values()))
         return float(self.settings.get(f"ui.laser.grid_nm.{self.model_key}", m["grid_nm"]))
 
     def on_devices_changed(self):
@@ -207,7 +230,7 @@ class LaserPage(Page):
                     continue
                 found_keys.add(key)
                 self.c_model.addItem(f"{MODELS[key]['name']} · SN {f.serial} · {f.address} (found)", (key, f.serial))
-        for key, m in MODELS.items():
+        for key, m in self.models.items():
             if key not in found_keys:
                 self.c_model.addItem(f"{m['name']} · not found on scan", (key, None))
         mine = self.hub.found.get(self.ROLE)
@@ -235,7 +258,7 @@ class LaserPage(Page):
             self.main.assign_unit(self.ROLE, MODELS[key]["kind"], serial)
 
     def _apply_model_ui(self):
-        m = MODELS.get(self.model_key, MODELS["hp8168e"])
+        m = self.models.get(self.model_key) or next(iter(self.models.values()))
         for key, r in self.cap.items():
             r.set(f"{self.grid_nm * 1e3:g} pm" if key == "grid" else m[key])
         W.set_combo_data(self.c_grid, self.grid_nm)
@@ -273,7 +296,132 @@ class LaserPage(Page):
         self.e_dbm.setValue(dbm)
         self.e_dbm.blockSignals(False)
         self.e_w.setValue(dbm_to_w(dbm))
+        self._sync_slider(dbm)
         self.settings.set("ui.laser.set_dbm", dbm)
+
+    @staticmethod
+    def _sws_enabled() -> bool:
+        from .. import ENABLED_LASERS
+        return "sws17101" in ENABLED_LASERS
+
+    def _sync_slider(self, dbm):
+        self.s_pw.blockSignals(True)
+        self.s_pw.setValue(int(round(max(-20.0, min(10.0, dbm)) * 100)))
+        self.s_pw.blockSignals(False)
+
+    def _slider_pw(self, v):
+        dbm = v / 100.0
+        self.e_dbm.blockSignals(True)
+        self.e_dbm.setValue(dbm)
+        self.e_dbm.blockSignals(False)
+        self.e_w.setValue(dbm_to_w(dbm))
+
+    # ---- FSC fine tuning (write-only; enabled by the supervised test) ------------------------------------
+    def _fsc_panel(self, settings):
+        self.pill_fsc = W.Pill("not confirmed")
+        p = W.Panel("Fine tuning · FSC (Δf ±2 GHz, 0.01 GHz steps)", self.pill_fsc)
+        self.s_fsc = QSlider(Qt.Horizontal)
+        self.s_fsc.setRange(-200, 200)
+        self.s_fsc.valueChanged.connect(lambda v: self._fsc_edited("slider", v / 100.0))
+        self.s_fsc.sliderReleased.connect(self.set_fsc)
+        self.e_df = W.dspin(0.0, -2.0, 2.0, 2, 0.01, "GHz")
+        self.e_dl = W.dspin(0.0, -16.1, 16.1, 3, 0.08, "pm")
+        self.e_df.editingFinished.connect(lambda: self._fsc_edited("df", self.e_df.value()))
+        self.e_dl.editingFinished.connect(lambda: self._fsc_edited("dl", self.e_dl.value()))
+        self.b_fsc = W.button("Set Δf", "primary", self.set_fsc)
+        self.b_fsc0 = W.button("Δf = 0", slot=lambda: (self._fsc_edited("df", 0.0), self.set_fsc()))
+        p.add(W.hbox(W.label("−2 GHz", "lbl"), self.s_fsc, W.label("+2 GHz", "lbl")))
+        p.add(W.hbox(W.field("Δf", self.e_df), W.field("= Δλ", self.e_dl), self.b_fsc, self.b_fsc0,
+                     W.button("Test FSC (watch the front panel)…", slot=self.test_fsc), None))
+        self.l_fsc = W.label("The laser doesn't answer FSC?, so this shows the last Δf sent. Locked until the "
+                             "supervised test confirms the command. Δλ = −λ²·Δf / c (higher frequency = shorter "
+                             "wavelength).", "hint", wrap=True)
+        p.add(self.l_fsc)
+        self._fsc_enable(bool(settings.get("ui.laser.fsc_confirmed", False)))
+        return p
+
+    def _fsc_enable(self, on):
+        for w_ in (self.s_fsc, self.e_df, self.e_dl, self.b_fsc, self.b_fsc0):
+            w_.setEnabled(on)
+        self.pill_fsc.set("confirmed" if on else "not confirmed — run the test", "ok" if on else "idle")
+        if on and self.hub.has(self.ROLE):
+            self.hub.call(self.ROLE, lambda d: setattr(d, "fsc_confirmed", True))
+
+    def _wl_now(self):
+        v = self.e_wl.value()
+        return v if v > 0 else 1550.0
+
+    def _fsc_edited(self, src, val):
+        lam = self._wl_now() * 1e-9
+        if src == "dl":
+            df = round(-val * 1e-12 * C_LIGHT / lam ** 2 / 1e9, 2)
+        else:
+            df = round(val, 2)
+        df = max(-2.0, min(2.0, df))
+        dl = -lam ** 2 * df * 1e9 / C_LIGHT * 1e12
+        for w_, x in ((self.e_df, df), (self.e_dl, round(dl, 3))):
+            w_.blockSignals(True)
+            w_.setValue(x)
+            w_.blockSignals(False)
+        if src != "slider":
+            self.s_fsc.blockSignals(True)
+            self.s_fsc.setValue(int(round(df * 100)))
+            self.s_fsc.blockSignals(False)
+
+    def set_fsc(self):
+        df = round(self.e_df.value(), 2)
+        self.call(lambda d: d.set_fsc_ghz(df), log=f"FSC Δf {df:+.2f} GHz")
+
+    def _fsc_poll(self, d):
+        if self.settings.get("ui.laser.fsc_confirmed", False) and not d.get("_fsc_flag_seen"):
+            self.hub.call(self.ROLE, lambda dev: setattr(dev, "fsc_confirmed", True))   # after (re)connect
+        sent = d.get("fsc_ghz")
+        if isinstance(sent, float) and not (self.s_fsc.isSliderDown() or self.e_df.hasFocus() or self.e_dl.hasFocus()):
+            self._fsc_edited("df", sent)
+
+    def test_fsc(self):
+        """Supervised: FSC=0.00, 0.05, 0.00 — after each, you say whether the front panel's Δf followed."""
+        if not self.hub.has(self.ROLE):
+            QMessageBox.information(self, "FSC test", "Connect the laser first.")
+            return
+        if QMessageBox.question(self, "FSC test",
+                                "This sends FSC=0.00, then FSC=0.05 (a 50 MHz shift), then FSC=0.00 to the laser, "
+                                "and asks after each whether the front panel's Δf shows that value.\n\n"
+                                "Watch the laser's front panel. Start?") != QMessageBox.Yes:
+            return
+        self._fsc_steps = [0.00, 0.05, 0.00]
+        self._fsc_ok = True
+        self._fsc_next()
+
+    def _fsc_next(self):
+        if not self._fsc_steps:
+            ok = self._fsc_ok
+            self.settings.set("ui.laser.fsc_confirmed", ok)
+            self._fsc_enable(ok)
+            self.hub.emit_log("LASER", "FSC test: " + ("confirmed — FSC=<GHz> sets the front panel's Δf" if ok else
+                                                       "NOT confirmed — FSC stays locked"))
+            QMessageBox.information(self, "FSC test", "FSC confirmed: fine tuning enabled." if ok else
+                                    "FSC not confirmed: the laser didn't follow FSC=<GHz>. Fine tuning stays "
+                                    "locked (the command name is different on this laser).")
+            return
+        v = self._fsc_steps.pop(0)
+
+        def ask(_r):
+            ans = QMessageBox.question(self, "FSC test", f"Sent FSC={v:.2f}.\n\nDoes the laser's front panel "
+                                                         f"Δf now show {v:+.2f} GHz?")
+            if ans != QMessageBox.Yes:
+                self._fsc_ok = False
+                if v != 0.0:                        # make sure it ends at zero
+                    self._fsc_steps = [0.00]
+                    self.call(lambda d: d.set_fsc_ghz(0.0, test=True), lambda _r: self._fsc_finish_fail())
+                    return
+                self._fsc_steps = []
+            self._fsc_next()
+        self.call(lambda d: d.set_fsc_ghz(v, test=True), ask, log=f"FSC test: FSC={v:.2f}")
+
+    def _fsc_finish_fail(self):
+        self._fsc_steps = []
+        self._fsc_next()
 
     # ---- polls -------------------------------------------------------------------------------------------
     def on_poll(self, role, d):
@@ -316,6 +464,14 @@ class LaserPage(Page):
                 w_.blockSignals(False)
             if isinstance(pw, (int, float)) and pw > 0:
                 self.e_w.setValue(pw)
+                if not self.s_pw.isSliderDown():
+                    self._sync_slider(round(w_to_dbm(pw), 2))
+        lim = d.get("power_limit")
+        self.pill_limit.set("power limit YES — set power not reached" if lim else
+                            ("power limit NO" if lim is False else "power limit —"),
+                            "warn" if lim else ("ok" if lim is False else "idle"))
+        if self._sws_enabled():
+            self._fsc_poll(d)
         self.b_on.setEnabled(not on)
         self._update_tooth()
 
@@ -337,7 +493,7 @@ class LaserPage(Page):
                 r.set(None)
             self.pill_tooth.set("laser not read", "idle")
             return
-        m = MODELS.get(self.model_key, MODELS["hp8168e"])
+        m = self.models.get(self.model_key) or next(iter(self.models.values()))
         sigma = None if known > 0 else laser_sigma_hz(nu, m["acc_nm"])
         t = nearest_tooth(nu, frep, self._fceo(), sigma, self.actual["beat_hz"])
         self.r_n.set(f"{t.n:,}" + (f" ± {t.n_uncertainty}" if t.n_uncertainty else ""))

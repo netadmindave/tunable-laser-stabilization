@@ -14,6 +14,10 @@ import time
 from .sliceopl import SliceOPL
 from .hp8168 import HP8168
 from .sws17101 import SWS17101
+
+# Lasers the app offers. The code for both stays (hp8168.py, sws17101.py, their sims and tests); list the one(s)
+# in use here. Bench: HP 8168D (the SWS17101 is out of the app for now).
+ENABLED_LASERS = ("hp8168",)
 from .rigol_mho5104 import RigolMHO5104
 from .beat_check import BeatCheckConfig, beat_fwhm, measure_beat, verify_beat
 from .laser_sequence import LaserLockParams, LaserLockSequence
@@ -24,9 +28,9 @@ SECTION = "LASER LOCK"
 def _classify(idn: str):
     u = idn.upper()
     if "8168" in u:
-        return "hp8168"
+        return "hp8168" if "hp8168" in ENABLED_LASERS else None      # HP left out of the app for now
     if any(w in u for w in ("SWS1", "JDS_UNIPHASE", "JDS UNIPHASE", "TUNICS")):
-        return "sws17101"
+        return "sws17101" if "sws17101" in ENABLED_LASERS else None      # SWS left out of the app for now
     if "MHO5" in u or ("RIGOL" in u and "MHO" in u):
         return "rigol_mho5104"
     return None
@@ -151,7 +155,7 @@ def register(api):
     api.add_device("rigol_mho5104", RigolMHO5104, "Rigol MHO5104 oscilloscope")
 
     api.add_role("opl2", "OPL #2 · laser → Brimrose", ["sliceopl"], capabilities=("opl",), order=20)
-    api.add_role("laser", "Tunable laser", ["hp8168", "sws17101"], capabilities=("tunable_laser",),
+    api.add_role("laser", "Tunable laser", list(ENABLED_LASERS), capabilities=("tunable_laser",),
                  poll_s=2.0, order=21)
     api.add_role("scope", "Oscilloscope · Rigol MHO5104", ["rigol_mho5104"], capabilities=("scope",),
                  poll_s=2.0, bench_row=True, order=30)

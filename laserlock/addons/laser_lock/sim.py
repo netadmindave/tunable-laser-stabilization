@@ -53,6 +53,7 @@ class HP8168Model(SCPIModel):
 
 class SWSModel(SCPIModel):
     def __init__(self):
+        self.unit, self.fsc = "MW", 0.0
         self.wl, self.p, self.on, self.speed = 1550.0, 0.0, False, 10
 
     def handle(self, c):
@@ -61,13 +62,23 @@ class SWSModel(SCPIModel):
         if u == "L?": return f"L={self.wl:.3f}"
         if u.startswith("L="): self.wl = float(u[2:]); return None
         if u == "F?": return f"F={299792458.0 / (self.wl * 1e-9) / 1e9:.1f}"
-        if u == "P?": return f"P={self.p:.2f}" if self.on else "P=DISABLED"
-        if u.startswith("P="): self.p = float(u[2:]); return None
+        # power is kept in dBm; P? / P= use the laser's current unit (front panel default here: mW, the case
+        # that misled the old driver)
+        if u == "P?":
+            if not self.on:
+                return "P=DISABLED"
+            return f"P={self.p:.2f}" if self.unit == "DBM" else f"P={10 ** (self.p / 10):.3f}"
+        if u.startswith("P="):
+            v = float(u[2:])
+            self.p = v if self.unit == "DBM" else 10 * math.log10(max(v, 1e-9)); return None
+        if u in ("DBM", "MW"): self.unit = u; return None
+        if u == "FSC?": return f"FSC={self.fsc:.2f}"
+        if u.startswith("FSC="): self.fsc = max(-2.0, min(2.0, round(float(u[4:]), 2))); return None
         if u == "ENABLE": self.on = True; return None
         if u == "DISABLE": self.on = False; return None
         if u == "SPEED?": return f"SPEED={self.speed}"
         if u.startswith("SPEED="): self.speed = int(u[6:]); return None
-        if u in ("DBM", "MW", "COHCTL_ON", "COHCTL_OFF"): return None
+        if u in ("COHCTL_ON", "COHCTL_OFF"): return None
         return None
 
 class RigolModel(SCPIModel):

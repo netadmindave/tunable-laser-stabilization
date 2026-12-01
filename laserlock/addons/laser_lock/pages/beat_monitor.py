@@ -48,6 +48,8 @@ def span_hz(settings) -> float:
 
 class _Bridge(QObject):
     result = Signal(object)
+    lw = Signal(object)
+    lw_prog = Signal(int, int)
 
 
 class BeatMonitor(QWidget):
@@ -102,11 +104,81 @@ class BeatMonitor(QWidget):
         self.l_note.setWordWrap(True)
         p.add(self.l_note)
         v.addWidget(p)
+        v.addWidget(self._linewidth_panel(settings))
 
         self._src_changed()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(250)
+
+    # ---- linewidth (HP 8563E, bench procedure) -----------------------------------------------------
+    def _linewidth_panel(self, settings):
+        from PySide6.QtWidgets import QProgressBar
+        k = f"{KEY}.linewidth"
+        p = W.Panel("Beat-note linewidth · HP 8563E")
+        self.lw_n = W.bind(settings, f"{k}.n", W.ispin(20, 1, 500), 20)
+        self.lw_span = W.bind(settings, f"{k}.span_hz", W.EngEdit(20e6, "Hz"), 20e6)
+        self.lw_rbw = W.bind(settings, f"{k}.rbw_hz", W.combo([("100 kHz", 100e3), ("300 kHz", 300e3),
+                                                                ("1 MHz", 1e6)]), 300e3)
+        self.lw_btn = W.button("Measure linewidth", "primary", self.measure_linewidth)
+        self.lw_prog = QProgressBar()
+        self.lw_prog.setMaximumWidth(220)
+        p.add(W.hbox(W.field("Sweeps averaged", self.lw_n), W.field("Span", self.lw_span),
+                     W.field("RBW = VBW", self.lw_rbw), self.lw_btn, self.lw_prog, None))
+        self.lw_fw = W.Readout("FWHM (−3 dB, averaged)", big=True)
+        self.lw_mx = W.Readout("Max-hold width (drift)")
+        self.lw_fm = W.Readout("At 1550 nm")
+        self.lw_pl = W.Readout("Per laser (Lorentzian / Gaussian)")
+        self.lw_c = W.Readout("Center")
+        p.add(W.hbox(self.lw_fw, self.lw_mx, self.lw_fm, self.lw_pl, self.lw_c, None))
+        self.lw_write = W.label("", "mono")
+        self.lw_write.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lw_write.setWordWrap(True)
+        p.add(self.lw_write)
+        p.add(W.label("Finds the beat in the span above, zooms in, sets LOG scale, RBW/VBW and a 50 ms sweep, puts "
+                      "the reference level just above the peak, then averages the sweeps as power and reads the "
+                      "−3 dB width. The max-hold width alongside shows how much of it is slow drift. Leaves the "
+                      "analyzer in that setup.", "hint", wrap=True))
+        self.br.lw.connect(self._lw_done)
+        self.br.lw_prog.connect(lambda a, b: (self.lw_prog.setMaximum(b), self.lw_prog.setValue(a)))
+        return p
+
+    def measure_linewidth(self):
+        if not self.hub.has("sa"):
+            self.lw_write.setText("spectrum analyzer not connected")
+            return
+        tgt = self._target_hz()
+        if tgt is None:
+            self.lw_write.setText("OPL #2 target unknown — connect OPL #2")
+            return
+        self._busy = True
+        self.lw_btn.setEnabled(False)
+        n, span, rbw = self.lw_n.value(), self.lw_span.value(), self.lw_rbw.currentData()
+        find = span_hz(self.settings)
+        br = self.br
+
+        def work(d):
+            from ..beat_check import measure_linewidth_sa
+            return measure_linewidth_sa(d, tgt, span_hz=span, rbw_hz=rbw, vbw_hz=rbw, n=n, find_span_hz=find,
+                                        progress=lambda a, b: br.lw_prog.emit(a, b))
+        self.hub.call("sa", work, lambda r: br.lw.emit(r), on_error=lambda e: br.lw.emit(e))
+
+    def _lw_done(self, r):
+        self._busy = False
+        self.lw_btn.setEnabled(True)
+        if isinstance(r, Exception):
+            self.lw_write.setText(f"measurement failed: {r}")
+            return
+        mhz = lambda x: f"{x / 1e6:.2f} MHz" if isinstance(x, float) and math.isfinite(x) else "—"
+        self.lw_fw.set(mhz(r["fwhm_hz"]))
+        self.lw_mx.set(mhz(r["fwhm_maxhold_hz"]))
+        self.lw_fm.set(f"{r['fwhm_fm']:.1f} fm" if math.isfinite(r["fwhm_fm"]) else "—")
+        self.lw_pl.set(f"{mhz(r['per_laser_lorentz_hz'])} / {mhz(r['per_laser_gauss_hz'])}")
+        self.lw_c.set(mhz(r["center_hz"]))
+        self.lw_write.setText(r["writeup"])
+        f = np.asarray(r["f"])
+        self.c_spec.setData(f, 10 ** ((np.asarray(r["avg_db"]) - np.max(r["avg_db"])) / 10))
+        self.hub.emit_log("BEAT", r["writeup"] + f" · max hold {mhz(r['fwhm_maxhold_hz'])}")
 
     # ---- capture -----------------------------------------------------------------------------------
     def _target_hz(self):

@@ -299,7 +299,18 @@ class SliceOPL(Device):
                 "pll_min": self.get_pll_min(),
                 "pll_max": self.get_pll_max(),
                 "hold": self._on(self.get_integrator_hold()),
+                **self._panel_extras(),
             }
+
+    def _panel_extras(self) -> Dict[str, Any]:
+        """What the OPL's own home screen shows besides the above: lock range (for the servo button colour),
+        PLL polarity and the AUX bar (greyed out when the AUX servo is off)."""
+        aux = self._on(self.get_aux_enabled()) if hasattr(self, "get_aux_enabled") else None
+        d = {"lock_range": self.get_lock_range() if hasattr(self, "get_lock_range") else None,
+             "pll_invert": self._on(self.get_pll_invert()), "aux_enabled": aux}
+        if aux:
+            d.update(aux_out_v=self.read_voltage("aux_out"), aux_min=self.get_aux_min(), aux_max=self.get_aux_max())
+        return d
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:

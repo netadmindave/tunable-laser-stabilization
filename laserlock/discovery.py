@@ -85,6 +85,7 @@ class ScanOptions:
     probe_exclusive_ports: bool = False   # let other probes talk to ports an exclusive probe claimed
     exclude: tuple = ()                   # addresses already open in this session (not re-probed)
     scanners: Dict[str, bool] = field(default_factory=dict)   # add-on scanner name -> on/off
+    extra_visa: tuple = ()                # LAN / gateway addresses VISA doesn't list by itself (always probed)
 
 
 @dataclass
@@ -232,7 +233,9 @@ def classify_idn(idn: str) -> Optional[str]:
 
 
 def probe_visa_resource(rm, res: str, opts: ScanOptions) -> Found:
-    bus = "GPIB" if res.upper().startswith("GPIB") else ("USB-TMC" if res.upper().startswith("USB") else "VISA")
+    u = res.upper()
+    bus = ("GPIB" if u.startswith("GPIB") else "USB-TMC" if u.startswith("USB") else
+           ("LAN-GPIB" if "GPIB" in u else "LAN") if u.startswith("TCPIP") else "VISA")
     try:
         inst = rm.open_resource(res)
     except Exception as e:
@@ -284,15 +287,42 @@ def probe_visa_resource(rm, res: str, opts: ScanOptions) -> Found:
             pass
 
 
+# LAN instruments VISA doesn't list by itself; probed on every GPIB/VISA scan (settings: visa.lan_addresses)
+DEFAULT_LAN = ("TCPIP::192.168.1.10::INSTR",)          # Rigol MHO5104 on the bench LAN
+
+
+def lan_addresses(settings) -> List[str]:
+    v = settings.get("visa.lan_addresses") if settings is not None else None
+    return list(DEFAULT_LAN) if v is None else [str(x) for x in v]
+
+
+def lan_resource(text: str) -> Optional[str]:
+    """What you type → a VISA resource: "192.168.1.10" → TCPIP::192.168.1.10::INSTR;
+    "192.168.1.20,gpib0,5" (LAN–GPIB gateway) → TCPIP::192.168.1.20::gpib0,5::INSTR; full resources as given."""
+    import re
+    t = (text or "").strip()
+    if "::" in t:
+        return t
+    m = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3})(?:\s*,\s*(gpib\d*)\s*,\s*(\d{1,2}))?", t, re.I)
+    if not m or any(int(x) > 255 for x in m.group(1).split(".")):
+        return None
+    ip = m.group(1)
+    return f"TCPIP::{ip}::{m.group(2).lower()},{m.group(3)}::INSTR" if m.group(2) else f"TCPIP::{ip}::INSTR"
+
+
 def scan_visa(opts: ScanOptions) -> Tuple[List[Found], List[Found]]:
     found, unknown = [], []
     if not REGISTRY.visa_classifiers and not REGISTRY.visa_probes:
         return found, unknown                       # no VISA add-ons: pyvisa not needed
     try:
         rm = HOOKS.resource_manager()
-        resources = rm.list_resources("?*::INSTR")
     except Exception:
         return found, unknown
+    try:
+        listed = list(rm.list_resources("?*::INSTR"))
+    except Exception:
+        listed = []
+    resources = listed + [r for r in opts.extra_visa if r and r not in listed]   # LAN addresses too
     for res in resources:
         if res.upper().startswith("ASRL") or res in opts.exclude:
             continue  # serial ports are handled by scan_serial; open ones are not re-probed
@@ -507,6 +537,8 @@ def connect_all(settings=None, opts: Optional[ScanOptions] = None, roles=None,
         settings = Settings()
     from .addonkit import ensure_loaded
     ensure_loaded(settings)
+    if opts is None:
+        opts = ScanOptions(extra_visa=tuple(lan_addresses(settings)))
     res = assign_roles(scan_all(opts, progress), settings.get("roles", {}))
     devices, errors = {}, {}
     for role, f in res.assignments.items():

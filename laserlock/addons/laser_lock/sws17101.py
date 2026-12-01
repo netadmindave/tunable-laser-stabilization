@@ -7,6 +7,7 @@ gated on the GPIB status-byte data-ready bit and the prefix is stripped.
 """
 from __future__ import annotations
 
+import math
 import re
 import time
 from typing import Any, Dict, Optional
@@ -33,13 +34,22 @@ OPTIONS = (
     Opt("frequency_ghz", "Frequency (F?)", "Wavelength", "number", lambda d: d.get_frequency_ghz(), unit="GHz"),
     Opt("speed", "Tuning speed (SPEED)", "Wavelength", "int", _speed_get, lambda d, v: d.set_speed(int(v)),
         unit="nm/s"),
-    Opt("power_unit", "Power unit", "Power", "choice", lambda d: d.unit, lambda d, v: d.set_unit(v),
-        choices=[("dBm", "DBM"), ("mW", "MW")], tip="Remembered by the driver (the TUNICS has no unit query)"),
-    Opt("power", "Power (in the unit above)", "Power", "number", lambda d: d.get_power(),
-        lambda d, v: d.set_power(v, "dBm" if d.unit == "DBM" else "mW")),
+    Opt("power_unit", "Power unit (display)", "Power", "choice", lambda d: d.display_unit,
+        lambda d, v: d.set_unit(v), choices=[("dBm", "DBM"), ("mW", "MW")],
+        tip="How the app shows power. The laser itself is always driven in dBm (it can't report its unit)."),
+    Opt("power", "Power (in the unit above)", "Power", "number", lambda d: d._power_display(),
+        lambda d, v: d.set_power(v, "dBm" if d.display_unit == "DBM" else "mW")),
     Opt("coherence", "Coherence control (write-only)", "Power", "bool", lambda d: d.coherence_sent,
         lambda d, v: d.set_coherence_control(bool(v)), tip="COHCTL has no readback on V4.02; shows the last value sent"),
 )
+
+
+def _num(r) -> Optional[float]:
+    """First number in a reply, exponent included ("P=1.00E-01" → 0.1)."""
+    if not isinstance(r, str):
+        return None
+    m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", r.split("=")[-1])
+    return float(m.group(0)) if m else None
 
 
 class SWS17101(Device):
@@ -68,18 +78,44 @@ class SWS17101(Device):
             pass
 
     # ---- status-byte gated I/O -------------------------------------------------------
-    def query(self, cmd: str, settle: float = SETTLE_QUERY_S, ready_timeout: float = 2.0) -> Optional[str]:
+    # A reply that arrives after its query gave up stays in the laser's output buffer; the next query then
+    # sees "data ready" at once and reads that OLD reply (bench: every answer was the previous query's). So:
+    # drain anything waiting before writing (kept in ``drained`` as late replies), and never read blind.
+    drained: list = []
+
+    def _drain(self, max_n: int = 5) -> list:
+        got = []
+        for _ in range(max_n):
+            try:
+                if not (self.io.read_stb() & 0x01):
+                    break
+                r = self.io.read().strip()
+            except Exception:
+                break
+            if not r:
+                break
+            got.append(r)
+        return got
+
+    def query(self, cmd: str, settle: float = SETTLE_QUERY_S, ready_timeout: float = 3.0) -> Optional[str]:
         with self.io.lock:
+            self.drained = self._drain()
             self.io.write(cmd)
             time.sleep(settle)
             deadline = time.time() + ready_timeout
-            while time.time() < deadline:
+            ready = False
+            while True:
                 try:
                     if self.io.read_stb() & 0x01:
+                        ready = True
                         break
                 except Exception:
                     break
+                if time.time() >= deadline:
+                    break
                 time.sleep(0.05)
+            if not ready:
+                return None                            # a late reply is drained (and reported) next time
             try:
                 raw = self.io.read().strip()
             except VisaIOError:
@@ -102,6 +138,8 @@ class SWS17101(Device):
     # ---- identity --------------------------------------------------------------------
     def identify(self) -> Identity:
         raw = self.query("*IDN?") or ""
+        self._dbm()                                    # the laser can't report its unit: work in dBm always
+        self.probe_extras()
         p = [x.strip() for x in raw.split(",")]
         return Identity(self.KIND, model=p[1] if len(p) > 1 else "SWS17101",
                         serial=p[2] if len(p) > 2 else "", firmware=p[3] if len(p) > 3 else "",
@@ -163,11 +201,20 @@ class SWS17101(Device):
         return self.set_wavelength_nm(cur + n_steps * self.grid_nm)
 
     # ---- power -------------------------------------------------------------------------------
-    def set_units_dbm(self): self.write("DBM"); self.unit = "DBM"
-    def set_units_mw(self): self.write("MW"); self.unit = "MW"
+    # The laser's P?/P= use whatever unit it is in (DBM / MW), and V4.02 can't report which. So the driver
+    # selects dBm right before every power read or write (the front panel may have been changed meanwhile) and
+    # converts on the PC. "Power unit" is only how the app displays it.
+    def _dbm(self):
+        self.write("DBM")
+        self.unit = "DBM"
+
+    def set_units_dbm(self): self._dbm()
+    def set_units_mw(self): self.display_unit = "MW"
 
     def set_unit(self, unit: str):
-        (self.set_units_mw if str(unit).upper().startswith("MW") else self.set_units_dbm)()
+        self.display_unit = "MW" if str(unit).upper().startswith("MW") else "DBM"
+
+    display_unit = "DBM"
 
     def set_power_dbm(self, dbm: float):
         return self.set_power(float(dbm), "dBm")
@@ -177,30 +224,77 @@ class SWS17101(Device):
 
     def get_power_w(self) -> Optional[float]:
         p = self.get_power()
-        if p is None:
-            return None
-        return dbm_to_w(p) if self.unit == "DBM" else p * 1e-3
+        return None if p is None else dbm_to_w(p)
 
     def set_power(self, value: float, unit: str = "dBm") -> Optional[float]:
+        """Set the output power. Always written in dBm (0.01 dB resolution), whatever unit is given."""
         unit = unit.lower()
-        if unit == "dbm":
-            if value > MAX_POWER_DBM:
-                raise SafetyError(f"{value} dBm above +{MAX_POWER_DBM} dBm")
-            self.set_units_dbm()
-        else:
-            if value > 10 ** (MAX_POWER_DBM / 10):
-                raise SafetyError(f"{value} mW above the +{MAX_POWER_DBM} dBm limit")
-            self.set_units_mw()
-        self.write(f"P={value:.2f}")
+        dbm = float(value) if unit == "dbm" else (10 * math.log10(float(value)) if float(value) > 0 else -99.0)
+        if dbm > MAX_POWER_DBM:
+            raise SafetyError(f"{dbm:.2f} dBm above +{MAX_POWER_DBM} dBm")
+        self._dbm()
+        self.write(f"P={dbm:.2f}")
         time.sleep(SETTLE_QUERY_S)
         return self.get_power()
 
     def get_power(self) -> Optional[float]:
+        """Output power in dBm (None while the output is disabled)."""
+        self._dbm()
         r = self.query("P?")
         if r is None or "DISABLE" in r.upper():
             return None
-        m = re.search(r"[-+]?\d+\.?\d*", r)
-        return float(m.group(0)) if m else None
+        return _num(r)
+
+    # ---- FSC (fine tuning Δf, ±2 GHz in 0.01 GHz steps) and APC: probed with queries only ----------------
+    # The laser's own command list isn't documented anywhere available. The front panel's FSC shows Δf in
+    # 0.01 GHz steps; the manual gives ±2 GHz. The command form follows the confirmed L=/L?, P=/P? pattern
+    # and is used only if the laser answers the query "FSC?"; every write is read back and checked.
+    extras = None
+
+    def probe_extras(self):
+        self.extras = {}
+        for key, cmd in (("fsc", "FSC?"), ("apc", "APC?")):
+            try:
+                r = self.query(cmd, ready_timeout=1.0)
+            except Exception:
+                r = None
+            self.extras[key] = r.strip() if isinstance(r, str) and r.strip() else None
+        return self.extras
+
+    def _power_display(self) -> Optional[float]:
+        p = self.get_power()
+        if p is None:
+            return None
+        return p if self.display_unit == "DBM" else round(dbm_to_w(p) * 1e3, 4)
+
+    def options(self):
+        """Driver options, plus FSC fine tuning when this laser answered FSC? on connect."""
+        opts = list(self.OPTIONS)
+        if self.has_fsc():
+            opts.insert(2, Opt("fsc_ghz", "Fine tuning Δf (FSC)", "Wavelength", "number",
+                               lambda d: d.get_fsc_ghz(), lambda d, v: d.set_fsc_ghz(v), unit="GHz", lo=-2.0, hi=2.0,
+                               tip="±2 GHz in 0.01 GHz steps (manual + front panel). Command form FSC= / FSC? "
+                                   "found by query; every write is read back."))
+        return opts
+
+    def has_fsc(self) -> bool:
+        return bool(self.extras and self.extras.get("fsc") and _num(self.extras["fsc"]) is not None)
+
+    def get_fsc_ghz(self) -> Optional[float]:
+        return _num(self.query("FSC?")) if self.has_fsc() else None
+
+    def set_fsc_ghz(self, ghz: float) -> Optional[float]:
+        if not self.has_fsc():
+            raise SafetyError("this laser didn't answer FSC? — fine tuning isn't available over GPIB")
+        v = round(float(ghz), 2)
+        if not -2.0 <= v <= 2.0:
+            raise SafetyError(f"Δf {v:+.2f} GHz outside ±2 GHz")
+        self.write(f"FSC={v:.2f}")
+        time.sleep(SETTLE_QUERY_S)
+        got = self.get_fsc_ghz()
+        if got is None or abs(got - v) > 0.006:
+            raise SafetyError(f"FSC write not confirmed: asked {v:+.2f} GHz, laser reports {got}")
+        return got
 
     # ---- speed / coherence ------------------------------------------------------------------
     def set_speed(self, speed: int):
@@ -234,16 +328,20 @@ class SWS17101(Device):
     # ---- snapshot ------------------------------------------------------------------------------
     def poll(self) -> Dict[str, Any]:
         wl = self.get_wavelength_nm()
+        self._dbm()
         p = self.query("P?")
         on = None if p is None else "DISABLE" not in p.upper()
         pv = None
         if on:
-            m = re.search(r"[-+]?\d+\.?\d*", p)
+            m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", p)
             pv = float(m.group(0)) if m else None
         pw = None if pv is None else (dbm_to_w(pv) if self.unit == "DBM" else pv * 1e-3)
         return {"wavelength_nm": wl, "frequency_thz": nm_to_thz(wl) if wl else None,
-                "power": pv, "power_unit": self.unit, "power_w": pw, "power_dbm": w_to_dbm(pw) if pw else None,
-                "output_on": on, "coherence_sent": self.coherence_sent, "grid_nm": self.grid_nm}
+                "power": (pv if self.display_unit == "DBM" else (round(pw * 1e3, 4) if pw else None)),
+                "power_unit": self.display_unit, "power_w": pw, "power_dbm": w_to_dbm(pw) if pw else None,
+                "output_on": on, "coherence_sent": self.coherence_sent, "grid_nm": self.grid_nm,
+                "fsc_ghz": self.get_fsc_ghz() if self.has_fsc() else None,
+                "apc": (self.extras or {}).get("apc")}
 
     def snapshot(self) -> Dict[str, Any]:
         d = self.poll()

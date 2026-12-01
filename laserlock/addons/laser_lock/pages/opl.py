@@ -6,7 +6,7 @@ import threading
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QGridLayout, QProgressBar, QTabWidget, QVBoxLayout,
+from PySide6.QtWidgets import (QLabel, QCheckBox, QComboBox, QGridLayout, QProgressBar, QTabWidget, QVBoxLayout,
                                QWidget, QLineEdit)
 
 from ..sliceopl import INTEGRATOR_CORNERS_HZ
@@ -88,6 +88,15 @@ class OPLPage(Page):
         self.seg_servo = W.Seg(["Servo off", "Servo on"])
         self.seg_servo.changed.connect(self.set_servo)
         p = W.Panel("Lock", self.seg_servo)
+        # the OPL's own home screen: Beat Freq, Target Freq (or Ext reference), servo state colour, PLL / AUX bars
+        self.f_beat = W.Readout("Beat Freq. [MHz]", big=True)
+        self.f_tgt = W.Readout("Target Freq. [MHz]", big=True)
+        self.f_servo = QLabel("Servo OFF")
+        self.f_servo.setAlignment(Qt.AlignCenter)
+        self.f_servo.setMinimumWidth(170)
+        self.f_servo.setFixedHeight(40)
+        self._blink = False
+        p.add(W.hbox(self.f_beat, self.f_tgt, self.f_servo, None))
         self.r_meas = W.Readout("Measured · READBN?")
         self.r_err = W.Readout("Error vs target")
         self.r_ref = W.Readout("Reference · READREF?")
@@ -102,6 +111,14 @@ class OPLPage(Page):
         self.bar.setFixedHeight(10)
         p.add(self.l_pll)
         p.add(self.bar)
+        self.l_aux = W.label("AUX servo off", "lbl")
+        self.bar_aux = QProgressBar()
+        self.bar_aux.setRange(0, 1000)
+        self.bar_aux.setTextVisible(False)
+        self.bar_aux.setFixedHeight(10)
+        self.bar_aux.setEnabled(False)
+        p.add(self.l_aux)
+        p.add(self.bar_aux)
         self.ck_hold = QCheckBox("Integrator hold")
         self.ck_hold.clicked.connect(lambda b: self.call(lambda d: d.integrator_hold(b), log=f"HOLD {b}"))
         self.l_err = W.label("", "mono")
@@ -110,6 +127,8 @@ class OPLPage(Page):
                       "on an external counter clocked from the same GPS reference.", "info"))
         if self.LOCK_HINT:
             p.add(W.label(self.LOCK_HINT, "hint"))
+        for extra in self.lock_panel_extras():
+            p.add(extra)
         g.addWidget(p, 0, 0)
 
         p = W.Panel("PLL servo filter")
@@ -445,6 +464,7 @@ class OPLPage(Page):
             self.bar.setValue(int(1000 * (out - lo) / (hi - lo)))
             self.l_pll.setText(f"PLL out {out:.2f} V in [PLLMIN {lo:.1f}, PLLMAX {hi:.1f}] · OPL range ±12 V")
         self.l_err.setText(f"error {W.fmt_num(d.get('error_v'), '{:.3f}')} V")
+        self._front_panel(d, b, t, has)
         self.ck_hold.setChecked(bool(d.get("hold")))
         self.hist.add(err=err, out=out)
         tt, y = self.hist.series("err")
@@ -452,6 +472,45 @@ class OPLPage(Page):
         tt, y = self.hist.series("out")
         self.c_out.setData(tt, y)
         self._has_beat = has
+
+    def lock_panel_extras(self):
+        """Rows a subclass adds to the Lock panel (widgets or layouts)."""
+        return []
+
+    def _front_panel(self, d, b, t, has):
+        """Mirror the OPL's home screen (manual §3.3.1)."""
+        self.f_beat.set(f"{b:.6f}" if has else "---")
+        ext = bool(getattr(self, "snap", {}) and self.snap.get("pfd_uses_dds") is False)
+        ref = d.get("reference")
+        if ext:
+            self.f_tgt.set(f"Ext {ref:.6f}" if isinstance(ref, float) else "Ext")
+        else:
+            self.f_tgt.set(f"{t:.6f}" if isinstance(t, float) else None)
+        servo, err, rng = d.get("servo_on"), d.get("error_v"), d.get("lock_range")
+        if not servo:
+            text, bg, fg = "Servo OFF", "#3A4350", "#E6EDF3"
+        elif isinstance(err, float) and isinstance(rng, float) and rng > 0:
+            # green inside the lock range, white close to it, flashing red far outside (railed)
+            if abs(err) <= rng:
+                text, bg, fg = "Servo ON · locked", "#1F9D55", "#FFFFFF"
+            elif abs(err) <= 2 * rng:
+                text, bg, fg = "Servo ON · near the range", "#FFFFFF", "#111111"
+            else:
+                self._blink = not self._blink
+                text, bg, fg = "Servo ON · far outside", ("#D7263D" if self._blink else "#5A1520"), "#FFFFFF"
+        else:
+            text, bg, fg = "Servo ON", "#1F9D55", "#FFFFFF"
+        self.f_servo.setText(text)
+        self.f_servo.setStyleSheet(f"background:{bg}; color:{fg}; border-radius:6px; font-weight:600;")
+        on = bool(d.get("aux_enabled"))
+        self.bar_aux.setEnabled(on)
+        lo, hi, out = d.get("aux_min"), d.get("aux_max"), d.get("aux_out_v")
+        if on and all(isinstance(x, float) for x in (lo, hi, out)) and hi > lo:
+            self.bar_aux.setValue(int(1000 * (out - lo) / (hi - lo)))
+            self.l_aux.setText(f"AUX out {out:.2f} V in [AUXMIN {lo:.1f}, AUXMAX {hi:.1f}]")
+        else:
+            self.bar_aux.setValue(0)
+            self.l_aux.setText("AUX servo off" if not on else "AUX out —")
 
     # --------------------------------------------------------------------------------- actions
     def set_servo(self, i):

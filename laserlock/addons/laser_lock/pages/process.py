@@ -187,7 +187,10 @@ class LaserLockPage(Page):
         p.add(self.ck_wd)
         p.add(W.grid([W.field("Lost for longer than", self.e_wd_wait), W.field("Error above", self.e_wd_err),
                       W.field("At most per hour", self.e_wd_max)], 3))
-        p.add(W.hbox(self.ck_rail, W.field("Railed for longer than", self.e_rail_wait), None))
+        self.ck_rail.setVisible(False)
+        self.e_rail_wait.setVisible(False)
+        p.add(W.label("A railed PLL output with the servo on is handled by \"Monitor PLL output\" on the OPL #2 page "
+                      "(servo off 5 s, relock, PLL invert if needed).", "hint", wrap=True))
         self.l_wd = W.label("Arms itself once the laser is locked; turning the OPL #2 servo off by hand disarms it "
                             "until the next lock.", "hint")
         p.add(self.l_wd)
@@ -360,37 +363,10 @@ class LaserLockPage(Page):
         self.start(from_watchdog=True)
 
     def _rail_guard(self, servo, railed, d) -> bool:
-        """Servo on + PLL output railed for longer than the set time → break the lock and relock (the
-        sequence's servo step switches the servo off first). Shares the watchdog's per-hour limit.
-        Returns True when it started a relock."""
-        wd = self._wd
-        if not (servo and railed) or not self.ck_rail.isChecked():
-            wd["rail_since"] = None
-            return False
-        if wd["running"] or (self.seq is not None and self.b_stop.isEnabled()):
-            return False                                   # the sequence handles rails itself
-        now = time.time()
-        if wd["rail_since"] is None:
-            wd["rail_since"] = now
-        if now - wd["rail_since"] < self.e_rail_wait.value():
-            return False
-        wd["rail_since"] = None
-        wd["relocks"] = [x for x in wd["relocks"] if now - x < 3600]
-        if len(wd["relocks"]) >= self.e_wd_max.value():
-            if not wd.get("rail_limit_logged"):
-                wd["rail_limit_logged"] = True
-                self.hub.emit_log("WATCHDOG", f"PLL railed with the servo on, but {len(wd['relocks'])} relocks in "
-                                              "the last hour already — not relocking")
-            return False
-        wd["rail_limit_logged"] = False
-        wd["relocks"].append(now)
-        wd["running"] = True
-        out = d.get("pll_out_v")
-        self._wd_state(f"relocking · PLL railed ({len(wd['relocks'])}/{self.e_wd_max.value()} this hour)", "warn")
-        self.hub.emit_log("WATCHDOG", f"OPL #2 PLL output {out:.2f} V railed with the servo on — breaking the lock "
-                                      "and relocking")
-        self.start(from_watchdog=True)
-        return True
+        """Retired: a railed PLL output is handled by "Monitor PLL output" on the OPL #2 page (servo off 5 s,
+        relock with the PLL-invert step), so only one thing ever acts on a rail."""
+        self._wd["rail_since"] = None
+        return False
 
     def _comb_pill(self):
         """Comb state from the Vescent Comb app's status file (read every 2 s)."""
@@ -516,6 +492,8 @@ class LaserLockPage(Page):
         self.pill_seq.set("running", "warn")
         self.b_start.setEnabled(False)
         self.b_stop.setEnabled(True)
+        from .. import rail_relock as RR
+        RR.BUSY["sequence"] = True
 
         def run():
             ok = self.seq.run()
@@ -541,6 +519,8 @@ class LaserLockPage(Page):
         self.mon.show_result({**s, "source": "lock monitor"})      # the monitor panel shows the same capture
 
     def _finished(self, ok):
+        from .. import rail_relock as RR
+        RR.BUSY["sequence"] = False
         self.pill_seq.set("laser locked" if ok else "stopped", "ok" if ok else "bad")
         if self._wd["running"]:
             self.hub.emit_log("WATCHDOG", "relock " + ("succeeded" if ok else "failed"))

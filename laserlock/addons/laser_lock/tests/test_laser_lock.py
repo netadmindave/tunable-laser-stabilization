@@ -12,8 +12,28 @@ def _comb_ok():
     return True, "comb locked (test)"
 
 
-def test_laser_grid_rounding_and_output(bench):
-    las = bench.laser
+def _sws(world):
+    """The SWS17101 is out of the app for now (ENABLED_LASERS) but its driver and sim are kept and tested."""
+    from laserlock import discovery
+    return discovery.open_found(discovery.Found("sws17101", "GPIB2::10::INSTR", "GPIB"))
+
+
+def _use_sws(monkeypatch):
+    """Put the SWS17101 (back) into the app for one GUI test."""
+    import laserlock_addons.laser_lock as LL
+    from laserlock.addonkit import REGISTRY
+    monkeypatch.setattr(LL, "ENABLED_LASERS", ("sws17101",))
+    monkeypatch.setattr(REGISTRY.roles["laser"], "kinds", ["sws17101"])
+
+
+def _hp(world):
+    """The HP 8168 is out of the app for now (ENABLED_LASERS) but its driver and sim are kept and tested."""
+    from laserlock import discovery
+    return discovery.open_found(discovery.Found("hp8168", "GPIB2::2::INSTR", "GPIB"))
+
+
+def test_laser_grid_rounding_and_output(world):
+    las = _hp(world)
     las.set_wavelength_nm(1550.123)
     assert abs(las.get_wavelength_nm() - 1550.12) < 1e-6      # HP 8168E 10 pm grid, nearest step
     las.set_wavelength_nm(1550.126)
@@ -25,8 +45,8 @@ def test_laser_grid_rounding_and_output(bench):
         las.set_wavelength_nm(1600.0)                         # range limit still enforced
 
 
-def test_laser_options_and_power_units(bench):
-    las = bench.laser
+def test_laser_options_and_power_units(world):
+    las = _hp(world)
     las.set_power_w(250e-6)
     p = las.poll()
     assert abs(p["power_w"] - 250e-6) < 1e-9 and abs(p["power_dbm"] - (-6.0206)) < 1e-3
@@ -36,6 +56,54 @@ def test_laser_options_and_power_units(bench):
     assert las.read_option("am_freq_hz") == 120e3
     las.write_option("wl_ref_set")
     assert abs(las.read_option("wl_ref_nm") - las.get_wavelength_nm()) < 1e-6
+    las.close()
+
+
+def test_hp8168d_is_the_laser_and_the_sws_is_out(bench):
+    from laserlock.addonkit import REGISTRY
+    assert REGISTRY.roles["laser"].kinds == ["hp8168"] and type(bench.laser).__name__ == "HP8168"
+
+
+def test_sws_power_is_right_whatever_unit_the_front_panel_is_in(world, bench):
+    """The laser starts in mW (front panel); P? answers in that unit. The driver must still read dBm."""
+    las = _sws(world)
+    sws = world.models["laser_sws"]
+    las.output_on()
+    sws.unit = "MW"                                  # someone switched the front panel to mW
+    las.set_power_w(250e-6)
+    assert abs(sws.p - (-6.02)) < 0.01               # written as -6.02 dBm
+    sws.unit = "MW"
+    p = las.poll()
+    assert abs(p["power_dbm"] - (-6.02)) < 0.01 and abs(p["power_w"] - 250e-6) < 1e-7
+    las.set_unit("MW")                               # display unit only
+    assert abs(las.poll()["power"] - 0.25) < 1e-3 and sws.unit == "DBM"
+    las.set_unit("DBM")
+    las.output_off()
+
+
+def test_sws_fine_tuning_fsc(world, bench):
+    """FSC is write-only and locked until confirmed (the supervised test); ±2 GHz."""
+    las = _sws(world)
+    las.fsc_confirmed = False
+    with pytest.raises(SafetyError):
+        las.set_fsc_ghz(0.37)                        # not confirmed yet
+    assert las.set_fsc_ghz(0.05, test=True) == 0.05 and world.models["laser_sws"].fsc == 0.05
+    las.fsc_confirmed = True
+    assert las.set_fsc_ghz(0.37) == 0.37 and las.get_fsc_ghz() == 0.37
+    with pytest.raises(SafetyError):
+        las.set_fsc_ghz(2.5)                         # ±2 GHz (manual)
+    las.set_fsc_ghz(0.0)
+    las.fsc_confirmed = False
+
+
+def test_sws_power_limit(world, bench):
+    las = _sws(world)
+    las.output_on()
+    las.set_power(10.0)                              # above what's available (+8.89 dBm on the bench)
+    assert las.get_power_limit() is True and abs(las.get_power() - 8.89) < 0.01
+    las.set_power(0.0)
+    assert las.get_power_limit() is False
+    las.output_off()
 
 
 def test_comb_tooth():
@@ -58,6 +126,7 @@ def test_rigol_generic_capture_and_nyquist_plan(bench):
 
 def test_beat_check_finds_offset_beat_with_the_scope(bench):
     from laserlock_addons.laser_lock import BeatCheckConfig, verify_beat
+    bench.laser.set_wavelength_nm(1550.1)          # beat at 51.8 MHz in the simulator
     bench.laser.output_on(confirm=True)
     _scope_fast(bench.scope)
     r = verify_beat(bench.opl2, scope=bench.scope, cfg=BeatCheckConfig(source="scope", scope_channel=2), scope_name="Rigol FFT")
@@ -82,7 +151,8 @@ def _lock_run(world, bench, **kw):
     world.opl2.counter_blind = True
     bench.opl2.set_target_beatnote(51.8)
     p = dict(wavelength_nm=1550.1, dwell_s=2.0, poll_s=0.1, servo_wait_s=0.2, scope_every_s=0.3,
-             beat_still_s=0.5, beat_every_s=0.1, scope_span_hz=2e6)          # short gate for tests
+             beat_still_s=0.5, beat_every_s=0.1, scope_span_hz=2e6,          # short gate for tests
+             rail_s=0.5, invert_wait_s=0.2, off_wait_s=0.3, linewidth_n=0)
     p.update(kw)
     seq = LaserLockSequence(dict(bench.devices), LaserLockParams(**p),
                             ask=lambda q, rows=None: asked.append(q) or True, comb_status=_comb_ok)
@@ -192,11 +262,14 @@ def test_rail_that_wont_clear_gives_up_with_servo_off(world, bench, monkeypatch)
     from laserlock_addons.laser_lock import LaserLockParams, LaserLockSequence
     bench.opl2.set_target_beatnote(50.0)          # can never lock here
     seq = LaserLockSequence(dict(bench.devices), LaserLockParams(dwell_s=0.5, poll_s=0.1, servo_wait_s=0.2,
-                                                                 rail_relocks=1, break_wait_s=0.1),
+                                                                 rail_relocks=1, break_wait_s=0.1, rail_s=0.5,
+                                                                 invert_wait_s=0.2, off_wait_s=0.3,
+                                                                 beat_still_s=0.5, beat_every_s=0.1,
+                                                                 scope_span_hz=20e6),
                             comb_status=_comb_ok)
     assert not seq.run()
-    d = seq.steps["monitor"].detail
-    assert "after 1 relock" in d and "servo left OFF" in d and not bench.opl2.servo_on(), d
+    d = seq.steps["servo"].detail                 # railed with PLLINVT off and on: not lockable here
+    assert "both PLL polarities" in d and "servo left OFF" in d and not bench.opl2.servo_on(), d
     bench.laser.output_off()
 
 
@@ -206,10 +279,12 @@ def test_laser_setpoint_ranges(world, bench):
     ch = sp.check(1549.8, 100e-6)
     assert ch["wavelength_nm"][1] == 1550.0 and ch["power_w"][1] == 1e-3
     assert set(sp.check(1550.3, 1.2e-3)) == {"wavelength_nm", "power_w"}
+    bench.laser.output_on()                          # the SWS reads power only with the output on
     bench.laser.set_wavelength_nm(1560.0)
     bench.laser.set_power_w(50e-6)
     sp.apply(bench.laser, sp.check(bench.laser.get_wavelength_nm(), bench.laser.get_power_w()))
     assert abs(bench.laser.get_wavelength_nm() - 1550.0) < 1e-6 and abs(bench.laser.get_power_w() - 1e-3) < 1e-9
+    bench.laser.output_off()
 
 
 def test_instrument_held_by_lab_tools_is_refused(world):
@@ -278,3 +353,230 @@ def test_beat_gate_waits_until_near_and_steady(world, bench):
     ok, seq, _ = _lock_run(world, bench, beat_near_hz=10.0, beat_timeout_s=1.5)
     assert not ok and seq.steps["beat"].status == "fail" and not bench.opl2.servo_on()
     bench.laser.output_off()
+
+
+def test_beat_on_the_other_side_inverts_the_pll(world, bench):
+    """Beat below the tooth: the servo rails with PLLINVT OFF, so the lock inverts the PLL and locks."""
+    from laserlock_addons.laser_lock import scope_owner
+    scope_owner.reset()
+    world.opl2.needs_invert = True
+    bench.opl2.set_pll_invert(False)
+    try:
+        ok, seq, _ = _lock_run(world, bench)
+        assert ok, [(k, s.status, s.detail) for k, s in seq.steps.items()]
+        assert "PLL invert ON" in seq.steps["servo"].detail and world.opl2.locked
+    finally:
+        world.opl2.needs_invert = False
+        bench.opl2.set_servo(False)
+        bench.opl2.set_pll_invert(False)
+        bench.laser.output_off()
+
+
+def test_sws_query_test_tab(world, tmp_path, monkeypatch):
+    """The query-test tab sends only queries and records what the (simulated) SWS answers."""
+    import time
+    from PySide6.QtWidgets import QApplication
+    from laserlock import discovery
+    from laserlock.gui.main_window import MainWindow
+    from laserlock.settings import Settings
+    app = QApplication.instance() or QApplication([])
+
+    def pump(sec, until=lambda: False):
+        t = time.time()
+        while time.time() - t < sec and not until():
+            app.processEvents()
+            time.sleep(0.01)
+    _use_sws(monkeypatch)
+    s = Settings(tmp_path / "s.json", autosave=False)
+    s.set("addons.dirs", [])
+    win = MainWindow(s, simulated=True)
+    res = discovery.assign_roles(discovery.scan_all(), {})
+    win.connect_found({"laser": res.assignments["laser"]}, res)
+    pump(6, lambda: win.hub.has("laser"))
+    qt = win.pages["laser"].query_test
+    qt.e_settle.setValue(0.0)
+    qt.e_ready.setValue(0.3)
+    sent = []
+    sws = world.models["laser_sws"]
+    orig = sws.handle
+    sws.handle = lambda c: (sent.append(c), orig(c))[1]
+    qt.run(all_rows=True)
+    pump(30, lambda: qt.b_run.isEnabled() and "queries sent" in qt.l_sum.text())
+    rows = {qt.t.item(r, 0).text(): (qt.t.item(r, 1).text(), qt.t.item(r, 3).text()) for r in range(qt.t.rowCount())}
+    assert rows["*IDN?"][1] == "answered" and "SWS17101" in rows["*IDN?"][0]
+    assert rows["L?"][1] == "answered" and rows["LIMIT?"][1] == "answered"
+    assert rows["FSC?"][1] == "no reply"                   # like the bench laser (V4.02)
+    assert rows["TYPE?"][1] == "no reply"                   # the sim doesn't know it, like a real unknown query
+    # nothing but queries went to the laser (DBM is the background poll selecting dBm before reading power)
+    assert all(c.endswith("?") or c == "DBM" for c in sent), sorted(set(sent))
+    qt.e_add.setText("lmin")                                 # not a query → refused
+    qt.add()
+    assert "LMIN" not in qt.queries()
+    qt.copy()
+    assert "FSC?" in app.clipboard().text() and "LIMIT?" in app.clipboard().text()
+    win.close()
+    pump(0.3)
+
+
+def test_to_dbm_and_linewidth_procedure(world, bench):
+    """LIN screens return volts or watts; the linewidth procedure works in dB on power."""
+    from laserlock_addons.laser_lock.beat_check import measure_linewidth_sa, to_dbm
+    assert abs(to_dbm([0.2236], "V")[0]) < 0.01 and to_dbm([1e-3], "W")[0] == 0.0          # RL 223.6 mV = 0 dBm
+    bench.laser.set_wavelength_nm(1550.1)
+    bench.laser.output_on()
+    sa = bench.sa
+    sa.set_scale("lin")                                   # like the bench: LIN screen
+    r = measure_linewidth_sa(sa, 50e6, n=5)
+    assert abs(r["center_hz"] - 51.8e6) < 0.3e6 and 0 < r["fwhm_hz"] < 2e6 and r["sweeps"] == 5
+    assert sa.get_scale() == "log" and "power average of 5 sweeps" in r["writeup"]
+    assert r["fwhm_maxhold_hz"] >= r["fwhm_hz"] * 0.9
+    bench.laser.output_off()
+
+
+def test_lock_reports_the_linewidth(world, bench):
+    from laserlock_addons.laser_lock import scope_owner
+    scope_owner.reset()
+    ok, seq, _ = _lock_run(world, bench, beat_role="sa", linewidth_n=3)
+    assert ok and "linewidth" in seq.steps["monitor"].detail, seq.steps["monitor"].detail
+    bench.opl2.set_servo(False)
+    bench.laser.output_off()
+
+
+def test_sws_stale_reply_is_drained_not_read(world):
+    """Bench bug: a late reply left in the buffer was read as the answer to the next query."""
+    las = _sws(world)
+    wl = las.get_wavelength_nm()
+    las.io.inst._pending.append("P=DISABLED")          # a P? answer that arrived late
+    got = las.query("L?")
+    assert las.drained == ["P=DISABLED"]               # drained and kept as a late reply…
+    assert abs(float(got) - wl) < 1e-6                 # …and L? got its own answer
+
+
+def test_query_test_files_late_replies_on_their_row(world, tmp_path, monkeypatch):
+    import time
+    from PySide6.QtWidgets import QApplication
+    from laserlock import discovery
+    from laserlock.gui.main_window import MainWindow
+    from laserlock.settings import Settings
+    app = QApplication.instance() or QApplication([])
+
+    def pump(sec, until=lambda: False):
+        t = time.time()
+        while time.time() - t < sec and not until():
+            app.processEvents()
+            time.sleep(0.01)
+    _use_sws(monkeypatch)
+    s = Settings(tmp_path / "s.json", autosave=False)
+    s.set("addons.dirs", [])
+    win = MainWindow(s, simulated=True)
+    res = discovery.assign_roles(discovery.scan_all(), {})
+    win.connect_found({"laser": res.assignments["laser"]}, res)
+    pump(6, lambda: win.hub.has("laser"))
+    d = win.hub.device("laser")
+    inst = d.io.inst
+    orig, orig_q = inst.write, d.query
+
+    def slow_write(cmd):                               # STATE? doesn't answer within the wait…
+        if cmd.strip() != "STATE?":
+            orig(cmd)
+
+    def q(cmd, **kw):                                  # …its answer arrives after the query gave up
+        r = orig_q(cmd, **kw)
+        if cmd == "STATE?":
+            inst._pending.append("STATE=7")
+        return r
+    inst.write, d.query = slow_write, q
+    qt = win.pages["laser"].query_test
+    qt._fill(["L?", "STATE?", "F?"])
+    qt.e_settle.setValue(0.0)
+    qt.e_ready.setValue(0.3)
+    qt.run(all_rows=True)
+    pump(20, lambda: qt.b_run.isEnabled() and "queries sent" in qt.l_sum.text())
+    rows = {qt.t.item(r, 0).text(): (qt.t.item(r, 1).text(), qt.t.item(r, 3).text()) for r in range(3)}
+    assert rows["STATE?"] == ("[late] 7", "late"), rows                 # filed under its own query
+    assert rows["F?"][1] == "answered" and "7" not in rows["F?"][0]       # F? got its own answer
+    inst.write, d.query = orig, orig_q
+    win.close()
+    pump(0.3)
+
+
+
+def test_laser_page_power_slider_and_fsc_test(world, tmp_path, monkeypatch):
+    import time
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from laserlock import discovery
+    from laserlock.gui.main_window import MainWindow
+    from laserlock.settings import Settings
+    app = QApplication.instance() or QApplication([])
+
+    def pump(sec, until=lambda: False):
+        t = time.time()
+        while time.time() - t < sec and not until():
+            app.processEvents()
+            time.sleep(0.01)
+    _use_sws(monkeypatch)
+    s = Settings(tmp_path / "s.json", autosave=False)
+    s.set("addons.dirs", [])
+    win = MainWindow(s, simulated=True)
+    res = discovery.assign_roles(discovery.scan_all(), {})
+    win.connect_found({"laser": res.assignments["laser"]}, res)
+    pump(6, lambda: win.hub.has("laser"))
+    pg = win.pages["laser"]
+    pg.s_pw.setValue(-350)                                   # slider → boxes
+    assert abs(pg.e_dbm.value() + 3.5) < 1e-9 and abs(pg.e_w.value() - 10 ** (-0.35) * 1e-3) < 1e-9
+    pg._fsc_edited("dl", -0.4)                               # Δλ −0.4 pm → Δf ≈ +0.05 GHz at 1550 nm
+    assert abs(pg.e_df.value() - 0.05) < 1e-9 and pg.s_fsc.value() == 5
+    assert not pg.b_fsc.isEnabled()                          # locked until the test
+    answers = iter([QMessageBox.Yes] * 4)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: next(answers))
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    sent = []
+    sws = world.models["laser_sws"]
+    orig = sws.handle
+    sws.handle = lambda c: (sent.append(c) if c.startswith("FSC") else None, orig(c))[1]
+    pg.test_fsc()
+    pump(10, lambda: s.get("ui.laser.fsc_confirmed"))
+    assert sent == ["FSC=0.00", "FSC=0.05", "FSC=0.00"] and sws.fsc == 0.0
+    assert s.get("ui.laser.fsc_confirmed") is True and pg.b_fsc.isEnabled()
+    pump(2, lambda: win.hub.device("laser").fsc_confirmed)
+    assert win.hub.device("laser").fsc_confirmed
+    # a "No" answer: not confirmed, and Δf is put back to zero
+    s.set("ui.laser.fsc_confirmed", False)
+    sent.clear()
+    answers2 = iter([QMessageBox.Yes, QMessageBox.Yes, QMessageBox.No])
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: next(answers2))
+    pg.test_fsc()
+    pump(10, lambda: sent[-1:] == ["FSC=0.00"] and len(sent) >= 3)
+    pump(1)
+    assert sent == ["FSC=0.00", "FSC=0.05", "FSC=0.00"] and s.get("ui.laser.fsc_confirmed") is False
+    sws.handle = orig
+    win.close()
+    pump(0.3)
+
+
+def test_laser_page_with_the_hp8168d(world, tmp_path):
+    """HP 8168D in use: the SWS-only controls (FSC, query test, power limit) aren't shown."""
+    import time
+    from PySide6.QtWidgets import QApplication
+    from laserlock import discovery
+    from laserlock.gui.main_window import MainWindow
+    from laserlock.settings import Settings
+    app = QApplication.instance() or QApplication([])
+    s = Settings(tmp_path / "s.json", autosave=False)
+    s.set("addons.dirs", [])
+    win = MainWindow(s, simulated=True)
+    win.show()
+    res = discovery.assign_roles(discovery.scan_all(), {})
+    assert res.assignments["laser"].kind == "hp8168"
+    win.connect_found({"laser": res.assignments["laser"]}, res)
+    t = time.time()
+    while not win.hub.has("laser") and time.time() - t < 6:
+        app.processEvents()
+        time.sleep(0.02)
+    pg = win.pages["laser"]
+    tabs = [pg.tabs.tabText(i) for i in range(pg.tabs.count())]
+    found = "hp8168e" if "8168E" in res.assignments["laser"].model.upper() else "hp8168d"
+    assert tabs == ["All instrument options"] and pg.model_key == found   # follows the connected model
+    assert not pg.b_fsc.isVisibleTo(pg) and not pg.pill_limit.isVisibleTo(pg)
+    assert pg.s_pw.isVisibleTo(pg)                        # the power slider works for the HP too
+    win.close()

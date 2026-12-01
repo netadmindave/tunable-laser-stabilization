@@ -197,6 +197,7 @@ def measure_beat_sa(sa, center_hz: float, span_hz: float = 2e6, trace: bool = Fa
     if s.get("span_hz") is None or abs(s["span_hz"] - span_hz) > 1:
         sa.set_span_hz(span_hz)
     f, p = sa.sweep_and_fetch()
+    p = to_dbm(p, sa.amplitude_unit())                 # LIN screens return volts or watts, not dB
     rbw = sa.qf("RB?")
     r = spectrum_fwhm(f, p, center_hz, span_hz, rbw, trace)
     r["instrument"] = "sa"
@@ -208,3 +209,86 @@ def measure_beat_any(dev, center_hz: float, span_hz: float, channel: int = 2, tr
     if hasattr(dev, "sweep_and_fetch"):
         return measure_beat_sa(dev, center_hz, span_hz, trace)
     return measure_beat(dev, channel, center_hz, span_hz, trace)
+
+
+def to_dbm(p, unit: str):
+    """Analyzer trace in its amplitude unit → dBm (50 Ω). On a LIN screen the 8563E returns volts (RL shown in
+    mV) or watts; the FWHM must be taken on power, in dB."""
+    p = np.asarray(p, dtype=float)
+    u = (unit or "dBm").strip()
+    with np.errstate(divide="ignore"):
+        if u == "V":
+            return 20 * np.log10(np.maximum(np.abs(p), 1e-15)) + 13.0103
+        if u == "W":
+            return 10 * np.log10(np.maximum(p, 1e-30)) + 30.0
+        if u == "dBmV":
+            return p - 46.9897
+        if u in ("dBµV", "dBuV"):
+            return p - 106.9897
+    return p
+
+
+C_LIGHT = 299_792_458.0
+
+
+def measure_linewidth_sa(sa, center_hz: float, span_hz: float = 20e6, rbw_hz: float = 300e3,
+                         vbw_hz: float = 300e3, sweep_s: float = 0.05, n: int = 20,
+                         find_span_hz: Optional[float] = 70e6, wl_nm: float = 1550.0,
+                         progress=None, stop=None) -> Dict[str, Any]:
+    """Beat-note linewidth with the HP 8563E, following the bench procedure (Beat_Note_Linewidth_1550nm):
+    find the beat in a wide span, zoom to ``span_hz`` around it (RBW / VBW 300 kHz, 50 ms sweep, LOG scale,
+    reference level just above the peak so the top isn't clipped), average ``n`` sweeps — as true power, on the
+    PC — and read the −3 dB width. A max-hold trace is kept alongside: its width shows how much is slow drift.
+
+    Returns center, fwhm_hz (averaged, the number to report), fwhm_maxhold_hz, fwhm_fm (at ``wl_nm``),
+    per-laser estimates for two similar lasers, a conditions/write-up string and the traces."""
+    # 1. find the beat
+    if find_span_hz:
+        sa.set_scale("log", 10)
+        sa.configure(center_hz=center_hz, span_hz=find_span_hz, sweep_time_s=0)
+        f0, p0 = sa.sweep_and_fetch()
+        pk = spectrum_fwhm(f0, to_dbm(p0, sa.amplitude_unit()), center_hz, find_span_hz)["peak_hz"]
+        if np.isfinite(pk):
+            center_hz = pk
+    # 2. zoom and set up as in the procedure
+    sa.set_scale("log", 10)
+    sa.configure(center_hz=center_hz, span_hz=span_hz, rbw_hz=rbw_hz, vbw_hz=vbw_hz, sweep_time_s=sweep_s)
+    # 3. reference level just above the peak (MKR→REF LVL), redone once if the first sweep was clipped
+    for _ in range(3):
+        f, p = sa.sweep_and_fetch()
+        p = to_dbm(p, sa.amplitude_unit())
+        rl = sa.qf("RL?")
+        top = float(np.max(p))
+        if rl is not None and top >= rl - 0.3:              # at the top of the screen: clipped
+            sa.set_ref_dbm(np.ceil(top) + 10)
+            continue
+        sa.set_ref_dbm(np.ceil(top) + 2)
+        break
+    # 4. average n sweeps as power, and max hold
+    acc, mx, done = None, None, 0
+    for i in range(max(1, int(n))):
+        if stop is not None and stop.is_set():
+            break
+        f, p = sa.sweep_and_fetch()
+        lin = 10 ** (to_dbm(p, sa.amplitude_unit()) / 10)
+        acc = lin if acc is None else acc + lin
+        mx = lin if mx is None else np.maximum(mx, lin)
+        done += 1
+        if progress:
+            progress(i + 1, n)
+    avg_db = 10 * np.log10(acc / done)
+    max_db = 10 * np.log10(mx)
+    # 5. −3 dB widths
+    ra = spectrum_fwhm(f, avg_db, center_hz, span_hz, rbw_hz)
+    rm = spectrum_fwhm(f, max_db, center_hz, span_hz, rbw_hz)
+    fw = ra["fwhm_hz"]
+    fm = (wl_nm * 1e-9) ** 2 * fw / C_LIGHT * 1e15 if np.isfinite(fw) else float("nan")
+    cond = (f"−3 dB, RBW {rbw_hz / 1e3:g} kHz, VBW {vbw_hz / 1e3:g} kHz, power average of {done} sweeps, "
+            f"{sweep_s * 1e3:g} ms sweep, span {span_hz / 1e6:g} MHz")
+    return {
+        "center_hz": ra["peak_hz"], "fwhm_hz": fw, "fwhm_maxhold_hz": rm["fwhm_hz"], "fwhm_fm": fm,
+        "per_laser_lorentz_hz": fw / 2, "per_laser_gauss_hz": float(fw / np.sqrt(2)), "level_dbm": ra["level_dbm"],
+        "sweeps": done, "rbw_hz": rbw_hz, "conditions": cond,
+        "writeup": f"Beat-note FWHM {fw / 1e6:.2f} MHz ({cond})" if np.isfinite(fw) else "no beat found",
+        "f": f, "avg_db": avg_db, "max_db": max_db,
+    }

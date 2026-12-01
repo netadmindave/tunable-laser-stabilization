@@ -62,7 +62,9 @@ class OPLModel(TextDevice):
             if getattr(self, "railed", False):
                 return
             off = abs(self.w.beat_offset_hz(self))
-            self.locked = off < getattr(self, "CAPTURE_HZ", 300.0) and self.servo_quality()
+            # the error-signal sign depends on which side of the comb tooth the beat is: wrong PLLINVT → rails
+            polarity_ok = (self.p["PLLINVT"] in ("ON", "1")) == bool(getattr(self, "needs_invert", False))
+            self.locked = off < getattr(self, "CAPTURE_HZ", 300.0) and self.servo_quality() and polarity_ok
             self.railed = not self.locked
         elif not self.servo_quality():
             self.locked, self.railed = False, True

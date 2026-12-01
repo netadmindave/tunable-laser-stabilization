@@ -53,6 +53,10 @@ class LaserLockParams:
     enforce_limits: bool = True
     rail_margin: float = 0.05                   # PLL output must stay this fraction of the range inside the limits
     rail_relocks: int = 2                       # break + relock this many times when railed, then give up
+    rail_s: float = 2.0                         # PLL output on a rail this long = wrong side → invert the PLL
+    linewidth_n: int = 20                       # after a good lock: beat linewidth, this many sweeps (0 = skip)
+    invert_wait_s: float = 2.0                  # after changing PLLINVT, wait this long before servo ON
+    off_wait_s: float = 5.0                     # relock: servo OFF this long before trying again
     break_wait_s: float = 0.5                   # servo off this long when breaking the lock
     setpoint_check: bool = True                 # ask to bring wavelength / power into range (off for relocks)
     window_hz: float = 200.0                    # counter error: shown only, never required
@@ -262,12 +266,18 @@ class LaserLockSequence:
                 note = " · was railed: lock broken and restarted"
             else:
                 note = " · was already on"
-        opl2.set_servo(True)
-        self._sleep(p.servo_wait_s)
+        from . import rail_relock as RR
+        held = RR.engage(opl2, self._log, p.rail_s, p.invert_wait_s, sleep=self._sleep, check=self._checkpoint,
+                         poll_s=min(0.2, p.poll_s))
         if not opl2.servo_on():
             self._set("servo", "fail", "servo did not report ON")
             return False
-        self._set("servo", "done", f"SERVO ON · {tgt_txt}{note}")
+        if not held:
+            opl2.set_servo(False)
+            self._set("servo", "fail", f"PLL output railed with both PLL polarities ({tgt_txt}) — servo left OFF")
+            return False
+        inv = opl2.get_pll_invert() in (True, 1, "1", "ON")
+        self._set("servo", "done", f"SERVO ON · {tgt_txt} · PLL invert {'ON' if inv else 'OFF'}{note}")
         self._log(f"OPL #2 SERVO ON · {tgt_txt}{note}")
 
         # 5. monitor -------------------------------------------------------------------------------
@@ -284,6 +294,25 @@ class LaserLockSequence:
             return None
         m = self.p.rail_margin * (hi - lo)
         return not (lo + m < out < hi - m)
+
+    def _linewidth(self, target_hz) -> str:
+        """Once the lock has held: the beat-note linewidth by the bench procedure (HP 8563E only)."""
+        p = self.p
+        sa = self.d.get("sa")
+        if p.linewidth_n <= 0 or sa is None or target_hz is None:
+            return ""
+        if not scope_owner.acquire(SCOPE_USER, wait_s=5.0):
+            return "linewidth skipped (analyzer busy)"
+        try:
+            from .beat_check import measure_linewidth_sa
+            r = measure_linewidth_sa(sa, target_hz, n=p.linewidth_n, find_span_hz=p.scope_span_hz,
+                                     stop=self._stop)
+            self._log(r["writeup"] + f" · max hold {_hz(r['fwhm_maxhold_hz'])}")
+            return f"linewidth {_hz(r['fwhm_hz'])} (avg {r['sweeps']}) · max hold {_hz(r['fwhm_maxhold_hz'])}"
+        except Exception as e:
+            return f"linewidth measurement failed: {e}"
+        finally:
+            scope_owner.release(SCOPE_USER)
 
     def _beat_gate(self, opl2) -> bool:
         """Wait until the beat is within beat_near_hz of the OPL target and has moved less than beat_still_hz
@@ -391,9 +420,10 @@ class LaserLockSequence:
                     self._set("monitor", "run", f"{rail_txt} — breaking the lock, relock {relocks}/{p.rail_relocks}")
                     self._log(f"OPL #2 railed with the servo on — breaking the lock and relocking "
                               f"({relocks}/{p.rail_relocks})")
-                    self._break(opl2)
-                    opl2.set_servo(True)
-                    self._sleep(p.servo_wait_s)
+                    from . import rail_relock as RR
+                    if not RR.relock(opl2, self._log, p.off_wait_s, p.rail_s, p.invert_wait_s, sleep=self._sleep,
+                                     check=self._checkpoint, poll_s=min(0.2, p.poll_s)):
+                        self._log("relock: railed with both PLL polarities")
                     railed_n, peaks, fwhms = 0, [], []
                     t_end = time.time() + p.dwell_s       # a full clean dwell after every relock
                     continue
@@ -436,6 +466,9 @@ class LaserLockSequence:
                 return False
         elif scope_note:
             parts.append(scope_note)
+        lw = self._linewidth(target_hz)
+        if lw:
+            parts.append(lw)
         self._set("monitor", "done", " · ".join(parts))
         self._log("laser locked to the comb · " + " · ".join(parts[2:] or parts))
         return True

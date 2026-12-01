@@ -63,6 +63,9 @@ class ConnectionsDialog(QDialog):
                                                                       "claimed"), False)
         self.o_quiet = W.bind(settings, f"{k}.only_on_change", QCheckBox("Show this dialog only when something changed"), False)
         v.addLayout(W.hbox(self.o_bt, self.o_visa, *self.o_scan.values(), self.o_ftdi, self.o_quiet, None))
+        v.addLayout(W.hbox(W.button("Scan COM ports", slot=lambda: self.rescan("serial")),
+                           W.button("Scan GPIB / VISA / LAN", slot=lambda: self.rescan("visa")), None))
+        v.addLayout(self._lan_row())
         if not REGISTRY.roles:
             v.addWidget(W.label("No add-ons are enabled, so there is nothing to look for. Settings → Add-ons… to "
                                 "turn modules and tools on.", "hint"))
@@ -154,22 +157,74 @@ class ConnectionsDialog(QDialog):
     def options(self) -> ScanOptions:
         return ScanOptions(skip_bluetooth=self.o_bt.isChecked(), visa=self.o_visa.isChecked(),
                            scanners={n: c.isChecked() for n, c in self.o_scan.items()},
-                           probe_exclusive_ports=self.o_ftdi.isChecked())
+                           probe_exclusive_ports=self.o_ftdi.isChecked(),
+                           extra_visa=tuple(discovery.lan_addresses(self.settings)))
 
-    def rescan(self):
-        self.pill.set("scanning…", "warn")
+    # ---- LAN addresses (VISA doesn't list LAN instruments by itself) ------------------------------
+    def _lan_row(self):
+        from PySide6.QtWidgets import QComboBox, QLineEdit
+        self.e_lan = QLineEdit()
+        self.e_lan.setPlaceholderText("IP address, e.g. 192.168.1.10  ·  LAN–GPIB gateway: 192.168.1.20,gpib0,5")
+        self.e_lan.returnPressed.connect(self._lan_add)
+        self.c_lan = QComboBox()
+        self._lan_fill()
+        return W.hbox(W.label("LAN", "lbl"), self.e_lan, W.button("Add + scan", slot=self._lan_add),
+                      self.c_lan, W.button("Remove", slot=self._lan_remove))
+
+    def _lan_fill(self):
+        self.c_lan.clear()
+        for a in discovery.lan_addresses(self.settings):
+            self.c_lan.addItem(a)
+        self.c_lan.setToolTip("Probed on every GPIB / VISA scan")
+
+    def _lan_add(self):
+        res = discovery.lan_resource(self.e_lan.text())
+        if res is None:
+            self.pill.set("not an IP address (e.g. 192.168.1.10) or a VISA resource", "warn")
+            return
+        cur = discovery.lan_addresses(self.settings)
+        if res not in cur:
+            self.settings.set("visa.lan_addresses", cur + [res])
+        self.e_lan.clear()
+        self._lan_fill()
+        self.rescan("visa")
+
+    def _lan_remove(self):
+        a = self.c_lan.currentText()
+        self.settings.set("visa.lan_addresses", [x for x in discovery.lan_addresses(self.settings) if x != a])
+        self._lan_fill()
+
+    def rescan(self, only=None):
+        """only = "serial" / "visa": scan that bus alone and keep the other section's results."""
+        self.pill.set("scanning…" if only is None else f"scanning {'COM ports' if only == 'serial' else 'GPIB / VISA / LAN'}…",
+                      "warn")
         self.b_connect.setEnabled(False)
         opts = self.options()
+        if only is not None:
+            opts.serial, opts.visa = only == "serial", only == "visa"
+            if only == "visa":
+                opts.scanners = {n: False for n in opts.scanners}
+        prev = self.result_scan
 
         def run():
             try:
                 res = discovery.scan_all(opts, progress=self.bridge.progress.emit,
                                          already_open=self.already_open)
+                if only is not None and prev is not None and not isinstance(prev, Exception):
+                    keep = lambda lst: [f for f in lst if self._bus_group(f.address) != only]
+                    res.found = keep(prev.found) + res.found
+                    res.unknown = keep(prev.unknown) + res.unknown
+                    res.skipped = keep(prev.skipped) + res.skipped
                 discovery.assign_roles(res, self.settings.get("roles", {}))
             except Exception as e:
                 res = e
             self.bridge.done.emit(res)
         threading.Thread(target=run, daemon=True).start()
+
+    @staticmethod
+    def _bus_group(address):
+        a = (address or "").upper()
+        return "serial" if a.startswith(("COM", "/DEV/", "ASRL")) else "visa"
 
     def _scanned(self, res):
         self.b_connect.setEnabled(True)

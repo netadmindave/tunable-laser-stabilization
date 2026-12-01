@@ -97,6 +97,65 @@ class OPL2Page(OPLPage):
         self.beat_timer.start(1000)
         self._beat_last = 0.0
 
+    # ---- PLL output monitor ---------------------------------------------------------------------------------
+    def lock_panel_extras(self):
+        k = f"ui.{self.ROLE}.pllmon"
+        self.ck_mon = W.bind(self.settings, f"{k}.on", QCheckBox(
+            "Monitor PLL output: if it rails (positive or negative) with the servo on, servo OFF, wait 5 s and relock "
+            "(inverting the PLL if it rails again for 2 s; 2 s before servo ON after an invert)"), False)
+        self.e_mon_rail = W.bind(self.settings, f"{k}.rail_s", W.dspin(2.0, 0.2, 60, 1, 0.5, "s"), 2.0)
+        self.e_mon_off = W.bind(self.settings, f"{k}.off_s", W.dspin(5.0, 0.5, 120, 1, 0.5, "s"), 5.0)
+        self.e_mon_inv = W.bind(self.settings, f"{k}.invert_s", W.dspin(2.0, 0.2, 60, 1, 0.5, "s"), 2.0)
+        self.e_mon_max = W.bind(self.settings, f"{k}.max_per_hour", W.ispin(6, 1, 120), 6)
+        self.l_mon = W.label("", "hint")
+        self._mon = {"since": None, "running": False, "times": []}
+        return [self.ck_mon,
+                W.grid([W.field("Railed for", self.e_mon_rail), W.field("Servo off for", self.e_mon_off),
+                        W.field("After an invert wait", self.e_mon_inv), W.field("At most per hour", self.e_mon_max)], 4),
+                self.l_mon]
+
+    def on_poll(self, role, d):
+        super().on_poll(role, d)
+        if role == self.ROLE and hasattr(self, "ck_mon"):
+            self._monitor_pll(d)
+
+    def _monitor_pll(self, d):
+        from .. import rail_relock as RR
+        m = self._mon
+        st = RR.rail_state(d.get("pll_out_v"), d.get("pll_min"), d.get("pll_max"))
+        if not (self.ck_mon.isChecked() and d.get("servo_on") and st):
+            m["since"] = None
+            return
+        if m["running"] or RR.BUSY["sequence"] or getattr(self, "_tuning", False):
+            return                                         # the lock sequence / auto-tune handle rails themselves
+        now = time.time()
+        m["since"] = m["since"] or now
+        if now - m["since"] < self.e_mon_rail.value():
+            return
+        m["since"] = None
+        m["times"] = [x for x in m["times"] if now - x < 3600]
+        if len(m["times"]) >= self.e_mon_max.value():
+            self.l_mon.setText(f"PLL railed {st}, but {len(m['times'])} relocks in the last hour already — not "
+                               "relocking (servo left as it is)")
+            return
+        m["times"].append(now)
+        m["running"] = True
+        off, rail, inv = self.e_mon_off.value(), self.e_mon_rail.value(), self.e_mon_inv.value()
+        hub = self.hub
+        self.l_mon.setText(f"PLL output railed {st} — servo OFF, relocking ({len(m['times'])} this hour)…")
+        hub.emit_log(self.ROLE.upper(), f"PLL output railed {st} with the servo on — servo OFF {off:g} s, relock")
+
+        def work(dev):
+            return RR.relock(dev, lambda s: hub.emit_log(self.ROLE.upper(), s), off, rail, inv)
+
+        def done(ok):
+            m["running"] = False
+            self.l_mon.setText(("relocked: PLL output off the rails" if ok else
+                                "relock failed: railed with both PLL polarities — servo left ON; it will retry")
+                               + time.strftime(" · %H:%M:%S"))
+        self.hub.call(self.ROLE, work, done, on_error=lambda e: (m.update(running=False),
+                                                                  self.l_mon.setText(f"relock error: {e}")))
+
     def extra_tabs(self):
         from .beat_monitor import BeatMonitor
         w = QWidget()
