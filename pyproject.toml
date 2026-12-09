@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "laserlock"
 version = "0.1.0"
 description = "Laser Lock: tunable laser locked to the comb through SLICE-OPL #2 and the Brimrose AOM, with the Rigol MHO5104"
+license = {text = "BSD-3-Clause"}
+authors = [{name = "Dave Smith"}]
 requires-python = ">=3.9"
 dependencies = [
     "numpy",
